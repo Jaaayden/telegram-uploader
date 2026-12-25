@@ -1,269 +1,322 @@
 <p align="center">
-  <img src="packaging/icon/icon-256.png" alt="Telegram 视频顺序上传器图标" width="128" height="128">
+  <img src="packaging/icon/icon-256.png" alt="Telegram Video Uploader icon" width="96" height="96">
 </p>
 
-<h1 align="center">Telegram 视频顺序上传器</h1>
-
-<p align="center">
-  一个只做一件事的 Windows / macOS 桌面应用：把文件夹里的 MP4 放进持久化队列，<br>
-  按顺序上传到你的 Telegram 频道。默认每个视频一条消息、使用文件名作为 Caption，也可最多 10 个视频合并发送并自定义 Caption。
-</p>
+<h1 align="center">Telegram Video Uploader</h1>
 
 <p align="center">
-  <a href="https://github.com/Jaaayden/telegram-uploader/releases/latest">下载最新版</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#可靠性与恢复">可靠性与恢复</a> ·
-  <a href="#从源码构建">从源码构建</a>
+  A focused macOS &amp; Windows desktop app that queues local MP4 files and uploads them strictly in order to a Telegram channel via MTProto Bot API — bypassing the 50&nbsp;MB limit with resumable chunks, optional 10-video albums, and custom captions.
 </p>
+
+<p align="center">
+  <a href="https://github.com/Jaaayden/telegram-uploader/releases/latest"><img src="https://img.shields.io/github/v/release/Jaaayden/telegram-uploader?style=flat-square&amp;label=Release" alt="Latest Release"></a>
+  <a href="https://github.com/Jaaayden/telegram-uploader/actions/workflows/build.yml"><img src="https://github.com/Jaaayden/telegram-uploader/actions/workflows/build.yml/badge.svg" alt="Build CI"></a>
+  <img src="https://img.shields.io/badge/Platform-macOS%2012%2B%20%7C%20Windows%2010%2F11-0f172a?style=flat-square" alt="Platform: macOS 12+ | Windows 10/11">
+  <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&amp;logo=go&amp;logoColor=white" alt="Go 1.26+">
+  <img src="https://img.shields.io/badge/UI-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87_(zh--CN)-2f7df6?style=flat-square" alt="UI Language: Simplified Chinese (zh-CN)">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-red.svg?style=flat-square" alt="License: MITNC-1.1"></a>
+</p>
+
+<p align="center">
+  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
+  <a href="#why-this-app">Features</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#install--quick-start">Download &amp; Setup</a> ·
+  <a href="#privacy-security--reliability">Privacy &amp; Reliability</a> ·
+  <a href="#troubleshooting--faq">FAQ</a> ·
+  <a href="#contributing">Contributing</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/main-dark.png">
+    <img src="docs/screenshots/main-light.png" alt="Telegram Video Uploader main queue window showing sequential MP4 uploads, completion stats, live speed, and oversize warning (demo data, zh-CN UI)" width="900">
+  </picture>
+  <br>
+  <em>Main queue running in safe <code>--demo</code> mode (follows system light/dark theme; current desktop UI is Simplified Chinese only).</em>
+</p>
+
+> [!NOTE]
+> **Desktop UI language:** The application interface (`internal/webui/index.html`) is currently **Simplified Chinese (`zh-CN`) only**, with no English UI toggle yet. All screenshots show the real `zh-CN` interface populated with built-in `--demo` sample data.
 
 ---
 
-## 目录
+## Why This App
 
-- [特点](#特点)
-- [快速开始](#快速开始)
-- [日常使用](#日常使用)
-- [可靠性与恢复](#可靠性与恢复)
-- [数据位置与诊断日志](#数据位置与诊断日志)
-- [设计说明](#设计说明)
-- [从源码构建](#从源码构建)
-- [验证与持续集成](#验证与持续集成)
-- [发布流程](#发布流程)
+- **Strict sequential order & optional albums:** Files upload one after another so channel messages match your queue order. Each video posts as its own message (default caption: filename without `.mp4`), or group up to **10 videos** into one Telegram media group with a combined newline caption (truncated safely at 1,024 UTF-16 code units).
+- **Bot-only MTProto upload (no 50 MB cap):** Never logs into a personal phone account. Uploads directly over Telegram MTProto via `gotd/td` and displays the Bot's real server-reported file size limit (typically ~2 GiB / 1.95 GiB).
+- **No duplicate posts on interruption:** Failures during chunk transfer retry automatically (5 times, `2/5/10/20/40s` backoff) from confirmed `512 KiB` parts. Interruptions at the final message-submission step stop as **"待确认" (Needs Confirmation)** instead of retrying blindly.
+- **Persistent queue with full control:** Drag-and-drop files or folders, duplicate detection, drag-to-reorder, batch Caption templates (`{name}`, `{index}`, `{total}`), safe cross-volume file moving (SHA-256 verified before removing source), pause/resume, scheduled start, and background menu bar / tray operation.
+- **Tunable throughput without wasting quota:** Switch between Compatibility (`4`), Balanced (`8`, default), and Fast (`12`) concurrent parts (applies to the next video), plus a live upload rate limit (`MB/s` or unlimited, effective immediately including active uploads).
+- **Tiny, self-contained native footprint:** Uses the OS WebView (`WKWebView` on macOS, `WebView2` on Windows) with zero bundled Chromium, zero network listeners, and no Go/Python/FFmpeg/TDLib/Local Bot API Server prerequisites.
 
-## 特点
+| Metric (measured from `v2.6.0` Release &amp; CI) | macOS (arm64) | macOS (x86_64) | Windows (amd64) |
+| :--- | ---: | ---: | ---: |
+| Release artifact size | 5.94 MiB (`6,230,777 B`) | 6.64 MiB (`6,962,083 B`) | 19.00 MiB (`19,920,384 B`) |
+| CI size budget (`.github/workflows/build.yml`) | 12 MiB | 12 MiB | 30 MiB |
+| Part size / Resume threshold | `512 KiB` / `> 10 MiB` | `512 KiB` / `> 10 MiB` | `512 KiB` / `> 10 MiB` |
+| Automatic in-app updates | Yes (`releases/latest`) | Yes (`releases/latest`) | Yes (`releases/latest`) |
 
-- **严格顺序与可选合并发送**：队列按顺序上传，频道里的消息顺序与队列一致。默认每个视频独占一条消息，Caption 为去掉 `.mp4` 后缀的文件名；添加多个视频时也可选择“合并发送”，每组最多 10 个视频合并为一条媒体组消息，默认按行列出组内所有文件名作为整组 Caption（超出 1024 字自动截断，发在第 1 个视频上以在频道气泡下方直接显示）。
-- **自定义 Caption 与队列排序**：单条视频、合并组及多选批量操作都支持自定义或清空 Caption（支持统一模板、批量前后缀 / 查找替换、逐条编辑和恢复默认）；队列中的待传条目支持拖动调整顺序，也支持上移 / 下移 / 置顶 / 置底。
-- **只用 Bot 身份**：不登录个人手机号账号，避免个人账号自动化带来的额外风控。
-- **绕过 50 MB 限制**：直接通过 Telegram MTProto 上传，不经过云端 HTTP Bot API；连接后会查询并显示当前 Bot 实际可用的文件大小上限（通常约 2 GiB）。
-- **可管理的持久化队列**：拖入或选择文件 / 文件夹、重复项提示、多选删除、批量重置；崩溃或退出后可恢复。
-- **关窗口不退出**：关闭窗口后应用留在后台继续上传和等定时，菜单栏（macOS）/ 系统托盘（Windows）里的图标可以重新打开窗口或退出。
-- **随时暂停、继续、定时，并支持断点续传**：暂停后接着传而不是重来；空闲、暂停、上传中都能设定时。
-- **不重复发送**：消息提交阶段的中断不会被盲目重试，而是标为“待确认”，由你检查频道后决定。
-- **三档上传并发**：兼容（4 路）、均衡（8 路，默认）、高速（12 路），随时切换，只影响下一个视频。
-- **上传限速**：可以给上传设一个速度上限，不抢占全部上行带宽；修改立即生效，包括正在上传的视频。
-- **应用内更新**：在“设置 → 关于与更新”里查看版本、检查并安装新版本，不用重新下载安装包。
-- **小而快**：界面用系统自带的 WebView 绘制，安装包约 6–7 MB（macOS 压缩包）/ 20 MB（Windows 单文件）。
-- **凭据不落盘**：`Bot Token`、`API Hash`、代理密码存入系统凭据库；Telegram session 用 AES-256-GCM 加密。
-- **自包含**：最终用户不需要安装 Go、Python、FFmpeg、TDLib 或本地 Bot API Server。
+```mermaid
+flowchart LR
+  A["Local MP4 Queue<br/>(Natural sort, JSON)"] --> B["Upload 512 KiB Parts<br/>(4 / 8 / 12 threads, Rate limit)"]
+  B -->|"Intermittent error"| R["Auto Retry (5x)<br/>2s → 5s → 10s → 20s → 40s<br/>Resume from confirmed parts"]
+  R --> B
+  B -->|"Parts ready"| C{"Submit Mode"}
+  C -->|"Single"| S["messages.sendMedia<br/>(with random_id)"]
+  C -->|"Album (≤10)"| M["messages.uploadMedia<br/>then messages.sendMultiMedia"]
+  M --> S2["Channel Message Sent<br/>(Time, Elapsed, Avg Speed)"]
+  S -->|"Success"| S2
+  S -->|"Missing parts error"| B
+  S -->|"Unknown outcome"| U["Mark 'Needs Confirmation'<br/>(User checks channel first)"]
+```
 
-> 任何程序都不能承诺“绝不会被限制”。请只向自己管理的频道上传合法内容，不要同时运行多个使用同一 Bot 的实例，也不要用于 spam。
+> No tool can guarantee zero platform restrictions. Upload only content you have the right to share to channels you manage, do not run two instances with the same Bot token, and do not use this app for spam.
 
-## 快速开始
+---
 
-### 1. 下载
+## Screenshots
 
-从 [GitHub Releases](https://github.com/Jaaayden/telegram-uploader/releases) 下载对应平台的文件：
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/settings-connection.png" alt="Settings panel showing Telegram Bot connection form with non-echoed secret placeholders, bound demo channel, and concurrency selector" width="100%">
+      <br>
+      <sub><strong>Connection &amp; Channel Binding</strong> — Secrets stay in the OS keyring and are never echoed back.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/settings-upload.png" alt="Settings panel showing concurrency presets (4/8/12), rate limit input and presets, real-time Bot file size limit, About v2.6.0, and disk log toggle" width="100%">
+      <br>
+      <sub><strong>Upload Tuning &amp; About</strong> — Concurrency profiles, live rate limiter, Bot limit (1.95 GB), and v2.6.0 updater.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/caption-batch.png" alt="Batch Caption editor modal applying template with index, total, and name placeholders and showing live per-item preview" width="100%">
+      <br>
+      <sub><strong>Batch Caption Editor</strong> — Templates (<code>{name}</code>, <code>{index}</code>, <code>{total}</code>), prefix/suffix, find/replace, and live preview.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/logs-panel.png" alt="In-app Upload Logs drawer with category filters, copy/clear buttons, disk persistence toggle, run summary, pause notice, and completed upload record" width="100%">
+      <br>
+      <sub><strong>Upload Logs &amp; Privacy Toggle</strong> — Filterable history, run summary, one-click clear, and optional disk persistence.</sub>
+    </td>
+  </tr>
+</table>
 
-| 平台 | 文件 |
-| --- | --- |
-| macOS（Apple 芯片） | `TelegramVideoUploader-macos-arm64.zip` |
-| macOS（Intel） | `TelegramVideoUploader-macos-x86_64.zip` |
-| Windows（64 位） | `TelegramVideoUploader-windows-amd64.exe` |
+---
 
-系统要求：macOS 12 或更新版本；Windows 10 / 11（需要 Microsoft Edge WebView2 运行时——Windows 11 和已更新的 Windows 10 自带，缺少时应用会给出微软官方的安装地址）。
+## Install & Quick Start
 
-`v*` 是正式版本；`nightly` 是始终指向主分支最新提交的滚动预览版（每次合并后被替换，不会累积旧版本）。每个 Release 都附带 `SHA256SUMS`，可用来核对文件完整性。
+### Setup with an AI Agent (Recommended)
 
-> **首次打开**：应用目前没有 Apple 公证和 Windows 代码签名。
-> - **macOS**：Gatekeeper 会提示“无法验证开发者”。在 Finder 中右键应用选择“打开”，或执行 `xattr -dr com.apple.quarantine /path/to/TelegramVideoUploader.app`。
-> - **Windows**：SmartScreen 可能提示“未知发布者”，选择“更多信息 → 仍要运行”。
+Copy this prompt into your AI coding agent (Antigravity, Codex, Cursor, etc.):
 
-### 2. 准备 Telegram 凭据
+```text
+Follow https://github.com/Jaaayden/telegram-uploader/blob/main/docs/agent-setup.md to install and verify Telegram Video Uploader on this machine (download the latest stable release asset, verify SHA256SUMS, handle OS first-launch warnings, and run a safe --version / --demo check without requesting or saving any Telegram credentials).
+```
 
-1. 在 [my.telegram.org](https://my.telegram.org/) 创建应用，获得 `API ID` 和 `API Hash`。
-2. 通过 [BotFather](https://t.me/BotFather) 创建 Bot，获得 `Bot Token`。
-3. 把 Bot 加入目标 Channel，设为管理员，只需授予“发布消息”权限。
+See [`docs/agent-setup.md`](./docs/agent-setup.md) for the step-by-step agent playbook (OS detection, checksum verification, macOS `/Applications` placement, Windows WebView2 check, troubleshooting, and redaction boundaries).
 
-### 3. 连接并绑定频道
+### Manual Download & Compatibility
 
-1. 打开应用，点左上角的连接状态或右上角的“设置”，填写三项凭据并点击“保存并连接”；需要时可选填 `SOCKS5` 代理。已保存的凭据不会回显，输入框留空表示不修改。
-2. 点击“绑定频道”，复制一次性验证码，把它作为一条临时消息发到目标频道。应用收到更新后会自动验证发帖权限并保存频道。
+Download the package matching your system from [GitHub Releases](https://github.com/Jaaayden/telegram-uploader/releases/latest):
 
-### 4. 先小规模试一次
+| Platform | Release Asset | Min OS &amp; Runtime |
+| :--- | :--- | :--- |
+| macOS (Apple Silicon) | `TelegramVideoUploader-macos-arm64.zip` | macOS 12+ (`WKWebView`, built-in) |
+| macOS (Intel) | `TelegramVideoUploader-macos-x86_64.zip` | macOS 12+ (`WKWebView`, built-in) |
+| Windows (64-bit) | `TelegramVideoUploader-windows-amd64.exe` | Windows 10 / 11 + Microsoft Edge WebView2 Runtime (built into Win11 &amp; updated Win10; app shows official install URL if missing) |
+| Checksums | `SHA256SUMS` | Verify integrity of downloaded assets |
 
-建议第一次只用两个很小的 MP4，验证顺序、Caption 和频道权限，再上传大文件。
+- `v*` tags are stable releases; `nightly` is a rolling prerelease from `main` (replaced on each push). The in-app updater only checks **stable** `releases/latest`, checks on launch and every 24 hours (toggleable), uses your configured SOCKS5 proxy, verifies byte size and `SHA256SUMS`, and keeps the previous copy beside the new one until the next healthy launch (macOS: `.TelegramVideoUploader.app.previous`; Windows: `*.exe.old`).
+- **Auto-update boundaries:** Updates cannot install while an upload is running, from a read-only folder, or while macOS runs the app via App Translocation (drag the `.app` to `/Applications` first). Development and `--demo` builds disable the updater.
 
-## 日常使用
+> [!IMPORTANT]
+> **First launch (unsigned builds):** Release binaries are currently **not** Apple-notarized (macOS uses ad-hoc signing) or Windows code-signed.
+> - **macOS:** Move `TelegramVideoUploader.app` into `/Applications`, then right-click → **Open**, or run:
+>   `xattr -dr com.apple.quarantine /Applications/TelegramVideoUploader.app`
+> - **Windows:** If SmartScreen shows "Unknown publisher", select **More info → Run anyway**.
 
-**添加视频**
+### Quick Start
 
-- 把视频文件或文件夹直接拖进窗口，或点“添加视频”选择文件 / 文件夹；文件和文件夹可以混着来，一次多个。
-- 文件夹只取顶层的 `.mp4` 文件，不递归子文件夹，也不跟随 symlink；不是 MP4 的文件会被忽略并告诉你数量。
-- 候选视频按文件夹、再按文件名自然升序（`2.mp4` 在 `10.mp4` 之前）显示，可全选、取消全选或逐项勾选，确认后才加入队列。
-- 添加 2 个及以上视频时，可以在弹窗里选择发送方式：“单独发送”（默认）或“合并发送（最多 10 个 / 条）”。选择合并发送时，选中的可上传视频会按顺序每 10 个自动分为一组（末尾不足 2 个时单独发成一条），超过上传上限的视频不参与合并。
-- 合并发送的组内视频会按顺序先上传到 Telegram 暂存，组内全部传完后统一提交为一条媒体组消息；默认把组内各视频的文件名按行合并写在整组消息下方（超出 1024 字自动截断）。如果中途暂停或程序中断，已经上传好的组内视频无需重传，遇到媒体引用过期时也会自动仅重传过期项。
-- **重复的视频不会被悄悄处理**。同一个文件已经在队列里时，候选列表会标出它当前的状态并让你选：
-  - “跳过重复的”（默认）：队列里现有的条目保持不变，只添加新的；
-  - “重新加入队列”：删除旧条目，把它作为新的待上传条目排到队尾——已经发送过的会再发一次。正在上传、提交或待确认的条目不能替换。
-- 另一个位置的同名同大小文件会标为“疑似重复”，默认不勾选，由你确认。
+1. **Create Telegram credentials:** Get an `API ID` and `API Hash` from [my.telegram.org](https://my.telegram.org/), create a Bot via [BotFather](https://t.me/BotFather) to get a `Bot Token`, and add the Bot as an **Administrator** to your target Channel with only the **Post Messages** permission.
+2. **Connect:** Open the app, click the top-left connection status or **设置 (Settings)**, fill in the three credentials (optional `SOCKS5` proxy), and click **保存并连接 (Save &amp; Connect)**. Saved secrets are never echoed back; leave fields blank to keep existing values.
+3. **Bind the channel:** Click **绑定频道 (Bind Channel)**, copy the one-time verification code, and post it temporarily to your target channel. The app verifies posting permission and saves the channel automatically.
+4. **Test small first:** Drop two tiny MP4 files to verify ordering, caption formatting, and channel permissions before queuing a large batch.
 
-**管理队列**
+<details>
+<summary><strong>Daily usage &amp; advanced features</strong></summary>
 
-- 每个条目在一行内显示文件名、独立进度、状态和当前可用操作；底部显示整个队列的总进度、速度和剩余时间。
-- 上传完成后，已发送条目会直接展示完成时间、本次耗时和平均速度，也可点击右上角“日志”打开上传日志面板查看完整记录。
-- 列表上方的分类（全部 / 待上传 / 进行中 / 已完成 / 需处理）可以快速筛出需要你处理的条目。
-- 支持多选（点击、Shift 连选、Ctrl / ⌘ 加选、Ctrl / ⌘ + A 全选）、全选、删除所选，以及工具栏“清理 ▾”菜单里的删除已完成和清空队列。这些操作只改本地队列，**不会**删除磁盘文件或 Telegram 消息。
-- **灵活移动文件**：工具栏“移动文件”、多选栏以及单行“移动”按钮支持把超限、失败、需处理、已发送、所选或其他非活动视频安全移动到指定目录（不覆盖同名目标，跨卷复制校验 SHA-256 后才删源文件）。
-- **调整队列顺序**：待传条目可通过行左侧的抓手（`⋮⋮`）拖动调整位置，或在选中后使用选择栏的上移 / 下移 / 置顶 / 置底按钮（快捷键 `Alt + ↑ / ↓`）。已发送、正在上传和待确认的条目保持原位不动；合并组默认作为一个整体一起移动，也可只拖动组内单个视频调整组内先后顺序。
-- **自定义 Caption**：待传或可恢复条目可通过行内的“Caption”按钮单独修改，或在多选后点击“编辑 Caption”进行批量修改——支持统一模板（可使用 `{name}`、`{index}`、`{total}`）、批量添加前后缀与查找替换、逐条编辑、留空不发 Caption，以及一键恢复默认文件名。合并发送的组会作为整体共享一条 Caption。
-- 取消、失败、中断或跳过的任务，可通过工具栏“重置任务”按所选、按状态或全部批量恢复为“待上传”，无需重新扫描。待确认、已发送、已移动和超限任务不会被批量重置。
+- **Adding videos &amp; albums:** Drag files/folders onto the window or click **添加视频 (Add Videos)**. Folders scan only top-level `.mp4` files (no recursion, no symlinks). Candidates sort naturally (`2.mp4` before `10.mp4`). When adding 2+ videos, choose **单独发送 (Single)** or **合并发送 (Album, up to 10/message)**; trailing single items send individually, and oversize videos are excluded from grouping.
+- **Duplicates:** Identical queued paths prompt you to either **跳过重复的 (Skip, default)** or **重新加入队列 (Re-queue at tail; already-sent items will post again)**. Active/sending/confirming items cannot be replaced. Same-name + same-size files in another directory are flagged as suspected duplicates and unchecked by default.
+- **Queue management &amp; reordering:** Filter tabs (**全部 / 待上传 / 进行中 / 已完成 / 需处理**), multi-select, batch delete (local queue only — never deletes disk files or Telegram messages), **重置任务 (Reset)** for cancelled/failed/interrupted/skipped jobs, and **移动文件 (Move Files)** for oversize/failed/sent/selected jobs (never overwrites targets; cross-volume moves copy, verify SHA-256, sync, then delete source). Queued items reorder via drag handle (`⋮⋮`) or toolbar buttons.
+- **Custom &amp; batch Captions:** Single or batch edit for queued/recoverable items: template placeholders `{name}`, `{index}`, `{total}`, prefix/suffix, find/replace, empty caption (no text), or restore filename default. Album groups share one caption (newline-joined filenames by default, truncated at 1,024 UTF-16 code units).
+- **Pause, resume &amp; schedule:** Pause stops immediately and resumes from confirmed parts later; **传完当前后暂停 (Pause after current)** waits for the active file. Scheduling works while idle, paused, or uploading (uploading → pauses now, resumes at scheduled time). Keep the app running in the background; quitting fully prevents automatic wake-up, and pending schedules restore on next launch.
+- **Background run &amp; single instance:** Closing the window (`⌘W` / close button) hides it to the macOS menu bar or Windows notification area while uploads/schedules keep running. Re-launching brings the existing window forward instead of spawning a second Bot instance. Quit via tray/menu **退出** or `⌘Q` (prompts if uploading or scheduled).
+- **Resumable uploads &amp; missing-part repair:** Files `> 10 MiB` upload in `512 KiB` parts via `upload.saveBigFilePart`. Telegram keeps uploaded parts for an undocumented window ("minutes to hours"). On resume, remaining parts upload first; if Telegram reports `FILE_PART_*` missing on submit (no message created), only the earlier missing parts are re-uploaded under the same file ID (**正在补传 xx%**). Only if that also fails is progress discarded for a full re-upload.
+- **Concurrency &amp; rate limiting:** Compatibility (`4` parts) suits restricted proxies/unstable links; Balanced (`8`, default, ~4 MiB in flight) suits most connections; Fast (`12`) helps high-latency, high-bandwidth links. No synthetic speed-test uploads are performed. Rate limits apply immediately (including active uploads) as an average speed over `512 KiB` bursts.
 
-**开始、暂停、继续与定时**
+</details>
 
-这三件事随时都能做，不需要先取消或重置：
+<details>
+<summary><strong>Keyboard shortcuts &amp; mouse actions</strong></summary>
 
-- **开始 / 继续**：立即运行。
-- **暂停**：正在上传的视频立刻停下，之后点“继续上传”从停下的位置接着传（见下面的“断点续传”）。想让当前视频传完再停，点底部的“传完当前后暂停”。正在提交频道消息的那一瞬间不会被打断，以免结果不明。暂停期间可以继续编辑队列。
-- **定时**：空闲、已暂停、正在上传时都可以设。空闲或暂停时是“到点开始 / 继续”；上传中设定时等于“现在暂停，到点继续”。到点之前随时可以改时间、取消，或直接点“继续上传”。应用需要保持运行（关闭窗口不算，见下面的“后台运行”）；完全退出后系统不会唤醒它，重新打开时恢复尚未执行的计划。
-- 要放弃某个视频，用该条目的“取消”或底部的“全部取消”；被取消的条目重试时从头上传。
+| Action | Shortcut | Notes |
+| :--- | :--- | :--- |
+| Select all visible items | <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>A</kbd> | Active when not typing in an input or modal |
+| Toggle item selection | <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + Click | Also works on row checkbox |
+| Range select | <kbd>Shift</kbd> + Click | Selects from last anchor row |
+| Move selected up / down | <kbd>Alt</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd> | For queued/movable items |
+| Remove selected from queue | <kbd>Delete</kbd> / <kbd>Backspace</kbd> | Local queue only; files &amp; channel posts untouched |
+| Cancel drag / close overlay / clear selection | <kbd>Escape</kbd> | Closes popovers, drawers, or modals first |
+| Copy file path | Double-click row | Copies full local path to clipboard |
 
-**后台运行**
+</details>
 
-- 点窗口的关闭按钮（macOS 也包括 ⌘W）只会隐藏窗口，上传和定时照常进行：macOS 上 Dock 图标也会收起，只留菜单栏图标；Windows 上任务栏按钮消失，图标在通知区域（可能在“^”折叠里）。
-- 点图标（Windows 左键，macOS 点开菜单里的“显示窗口”）把窗口找回来；再次打开应用也会把正在运行的那个窗口调出来，不会再启动第二个（同一个 Bot 不要同时跑两个实例）。
-- **真正退出**：图标菜单里的“退出”，或 macOS 的 ⌘Q / Dock 菜单的“退出”。有上传在进行或有未执行的定时时，会先把窗口调出来，让你确认。
-- 如果系统里没有可用的通知区域（例如 Explorer 没有运行），关闭窗口就像以前一样直接退出，避免窗口藏起来后找不回。
+---
 
-**断点续传**
+## Privacy, Security & Reliability
 
-大于 10 MB 的视频按 512 KiB 分片上传。暂停、网络中断或自动重试后，应用会用同一个文件标识只补传还没确认的分片，而不是从头再来。不管停了多久，继续时都会先尝试接着传。
+- **Local data directory** (mode `0700`; files `0600`; override via `TVU_DATA_DIR` for dev/demo):
+  - **macOS:** `~/Library/Application Support/TelegramVideoUploader/`
+  - **Windows:** `%AppData%\TelegramVideoUploader\`
+- **Credentials &amp; session encryption:** `Bot Token`, `API Hash`, `Proxy Password`, and the base64 32-byte `session_key` are stored **only** in the OS keyring (`telegram-video-uploader` via `zalando/go-keyring`: macOS Keychain / Windows Credential Manager) — never in JSON files. `telegram-session.enc` is encrypted with **AES-256-GCM** (nonce prepended, atomic `0600` write).
+- **Network &amp; telemetry:** **Zero telemetry, zero analytics, zero automatic log uploads.** Normal desktop builds listen on **no network ports** (UI loads from memory via WKWebView / WebView2). Outbound connections go only to Telegram MTProto servers (optionally via your SOCKS5 proxy) and GitHub API/Releases for update checks (toggleable). Update checksums (`SHA256SUMS`) protect against corrupted downloads over HTTPS; they are not an independent code signature.
+- **Log privacy &amp; redaction:** Disk logging (`logs/app.log`) can be turned off via the **持久化保存到磁盘** toggle and wiped anytime with **清除日志** (deletes both UI panel and disk backups). `app.log` redacts common credential formats (`api_hash`, `bot_token`, `password`, `secret`, `bearer`, Telegram bot-token patterns), though it records **video basenames** (without folder paths). `crash-<run-id>.log` is raw Go runtime panic output and is **not redacted** — always inspect before sharing.
 
-Telegram 只把已上传的分片保留“几分钟到几小时”（官方文档的原话，没有确切数字），所以停得久了，之前的分片可能已经被清理。这要到提交消息时才知道，应用的处理是：
+<details>
+<summary><strong>Reliability &amp; recovery matrix</strong></summary>
 
-- 先把剩下的部分传完并提交。分片都还在的话，直接完成。
-- 如果 Telegram 回答之前的分片缺失，就用同一个文件标识只把那一段补传上去，再提交一次。此时条目会显示“正在补传 xx%”。这样加起来传的数据量和从头上传一样，不会多传。
-- 补传后仍然不行（很少见），才丢弃进度，整个文件重新上传。
+| Scenario | Behavior |
+| :--- | :--- |
+| Chunk/connection error before submission | Retries 5 times (`2, 5, 10, 20, 40s` backoff) resuming confirmed parts; marks failed and advances queue if exhausted |
+| Disconnect / cancel during message submission | Stops as **待确认 (Needs Confirmation)** without blind retry; user checks channel before marking sent or re-uploading |
+| Process crash or force-kill | In-flight jobs restore as **中断 (Interrupted)**; queue, pause state, and per-message `random_id` persist atomically |
+| Telegram `FLOOD_WAIT` | Waits the duration requested by the server; no paid flood skip, no parallel-file bypass |
+| Truncated trailing `mdat` box in MP4 (valid `moov`) | Shows warning **源 MP4 尾部结构不完整** and uploads as-is without modifying the source file |
+| File exceeds current Bot upload limit | Skipped from upload; one-click safe move (never overwrites; cross-volume copy → SHA-256 check → sync → delete source) |
+| Corrupt session or deleted keyring key | Renames unreadable file to `telegram-session.enc.invalid` and logs in again with Bot Token (temporary keyring errors keep the file intact) |
+| System auto-sleep during uploads | Uses `caffeinate` on macOS and `SetThreadExecutionState` on Windows |
 
-“分片缺失”这个回答意味着消息还没有创建，所以以上过程不会在频道里产生重复消息。
+In-flight byte progress and resume checkpoints stay in memory until a state transition (pause/cancel/fail/exit), avoiding per-chunk fsync stalls.
 
-进度只在状态变化（暂停、取消、失败、退出）时落盘，不会每个分片写一次磁盘；程序崩溃时最近一段进度会丢失。
+</details>
 
-**并发档位**
+<details>
+<summary><strong>Diagnostic log files &amp; fields</strong></summary>
 
-默认的“均衡（8 路）”最多保持约 4 MiB 数据在途，适合大多数网络。受限代理或不稳定网络可改用“兼容”；延迟高而上行带宽充足时可试“高速”。
+Inside `<data-dir>/logs/`:
+- `app.log`: Low-frequency lifecycle events (`job_start`, `job_sent` with `finished_at`/`elapsed`/`avg_speed`/`sent_bytes`, `job_attempt_end`, `queue_stop`). Max `5 MiB`, keeps up to `3` rotated backups.
+- `crash-<run-id>.log`: Captures Go runtime panics / fatal errors (`0600`); deleted automatically if empty on clean exit.
+- `run-state.json`: `schema_version`, `run_id`, `started_at`, `ended_at`, `clean`, `goos`, `goarch`, `runtime`, and `pid` to detect unclean exits.
 
-应用不会通过额外上传测试文件来“自动测速”——结果容易受 Telegram 路由和瞬时波动影响，还会浪费流量。想比较档位，请用同一个较大的视频分别测试；高速档没有稳定提升就继续用均衡档。个人账号 Premium 的客户端速度不能直接等同于 Bot 会话能达到的速度。
+On Windows, if the window closes silently without a Go crash file (e.g., GPU driver crash, OS reboot, or external termination), also check **Reliability Monitor** or **Event Viewer → Windows Logs → Application**.
 
-**上传限速**
+</details>
 
-点顶部的限速按钮，或在“设置 → 上传”里，直接输入一个数值（单位 MB/s，可以是小数；留空或 0 表示不限），也可以点快捷档位。限速立即生效，不需要重新连接，正在上传的视频也会跟着变。限速控制的是平均速度：数据仍按 Telegram 的 512 KiB 分片发送，所以限速很低时流量会呈一小段一小段的突发。
+---
 
-**更新**
+## Troubleshooting & FAQ
 
-应用启动后和之后每 24 小时会检查一次 GitHub 上的最新正式版本（可在设置里关闭）。发现新版本时顶部会出现提示，在“设置 → 关于与更新”里点“下载并安装”，下载并校验完成后点“重启并更新”即可，队列和设置都会保留。
+<details>
+<summary><strong>Common issues &amp; fixes</strong></summary>
 
-- 更新包从本仓库的 GitHub Release 下载，并用同一发布里的 `SHA256SUMS` 校验；如果启用了 SOCKS5 代理，更新也走这个代理。
-- 上传进行中不会重启；等队列结束或暂停后再点。
-- 旧版本会暂时保留在原位置旁边（macOS：`.TelegramVideoUploader.app.previous`；Windows：`TelegramVideoUploader….exe.old`），新版本成功启动后自动删除。万一新版本打不开，把它改回原名即可退回。
-- macOS 上请先把应用拖到“应用程序”文件夹再打开；直接在“下载”文件夹里运行时，系统会把它放在只读的临时位置，无法自我更新。程序所在文件夹不可写时同样只能到发布页面手动下载。
+| Symptom | Platform | Fix |
+| :--- | :--- | :--- |
+| "Developer cannot be verified" | macOS | Move `.app` to `/Applications`, right-click → **Open**, or run `xattr -dr com.apple.quarantine /Applications/TelegramVideoUploader.app`. |
+| In-app update says read-only / App Translocation | macOS | Drag the `.app` out of Downloads/DMG into `/Applications` before launching, or download the new zip manually. |
+| "Microsoft Edge WebView2 runtime not found" | Windows | Install the official Evergreen WebView2 Runtime linked in the dialog, then relaunch. |
+| SmartScreen "Unknown publisher" warning | Windows | Click **More info → Run anyway** (binaries are not yet code-signed). |
+| Job stuck in **待确认 (Needs Confirmation)** | All | Open your Telegram channel and check if the video posted, then choose **已送达 (Mark Sent)**, **重新上传 (Re-upload)**, or **跳过 (Skip)**. |
+| Update or Telegram connection times out | All | Configure your `SOCKS5` proxy in **设置 → Telegram 连接**; the updater automatically uses the same proxy. |
+| Need to roll back a broken update | macOS / Windows | Restore the parked copy beside the app (macOS: `.TelegramVideoUploader.app.previous`; Windows: `*.exe.old`). |
+| Why not use a personal account for Premium 4 GB? | All | Telegram does not grant personal Premium limits to Bots, and avoiding user-account automation reduces account-restriction risk. |
 
-## 可靠性与恢复
+</details>
 
-| 场景 | 行为 |
-| --- | --- |
-| 分片或连接在消息提交前中断 | 自动重试 5 次（2、5、10、20、40 秒退避），每次从已确认的分片接着传；耗尽后标记失败并继续下一条，不卡住整个队列 |
-| 取消 / 断线恰好发生在消息提交阶段 | 不盲目重试，标为“待确认”；请先检查频道，再选择“已发送”或明确确认重新上传 |
-| 进程崩溃或被终止 | 上传阶段的任务标为“中断”，可重新开始；队列、暂停状态、每条消息的 `random_id` 等关键状态用原子文件持久化 |
-| Telegram 要求等待（`FLOOD_WAIT`） | 按服务端要求等待，不启用付费 flood skip，也不会用多文件并发绕过限制 |
-| MP4 的 `moov` 完整但末尾 `mdat` 声明长度超过实际文件 | 显示“源 MP4 尾部结构不完整”警告并原样上传，不修复源文件；重要视频建议重新复制完整文件 |
-| 文件超过 Bot 当前上限 | 不上传；可一键移动到指定文件夹。移动从不覆盖同名目标，跨卷时复制、校验 SHA-256、同步落盘后才删除源文件 |
-| 加密 session 损坏，或凭据库里的加密密钥丢失 | 旧文件改名为 `telegram-session.enc.invalid`，用 Bot Token 自动重新登录；凭据库只是暂时不可用时不会丢弃 session |
-| 电脑自动休眠 | 上传期间 macOS 使用 `caffeinate`、Windows 使用 `SetThreadExecutionState` 阻止休眠 |
+---
 
-上传中的字节进度和续传位置平时只在内存里，状态变化时才写盘，避免上传线程每秒等待磁盘同步。
+## Development & Contributing
 
-## 数据位置与诊断日志
+<details>
+<summary><strong>Architecture &amp; design notes</strong></summary>
 
-| 平台 | 应用数据目录 |
-| --- | --- |
-| macOS | `~/Library/Application Support/TelegramVideoUploader/` |
-| Windows | `%AppData%\TelegramVideoUploader\` |
+- **UI (`internal/webui/`):** Self-contained pure HTML/CSS/JS embedded via `go:embed` with no build step and no third-party frontend dependencies. Talks to Go over the native WebView message channel (`WKWebView` / `WebView2`), never listens on a TCP port in production, and follows system light/dark mode.
+- **Core separation:** Connection, queue, scheduling, rate limiting, and updater rules live in `internal/service/` and `internal/app/`; the UI sends requests and receives incremental row diffs.
+- **Icon:** `packaging/icon/icon.svg` is the single source file; platform icons are generated via [`packaging/icon/README.md`](./packaging/icon/README.md).
 
-目录里保存队列、设置和加密 session。**敏感凭据不在任何 JSON 文件中**，只在系统凭据库（macOS Keychain / Windows Credential Manager）里。
+</details>
 
-“设置”底部的“关于与更新”和右上角“日志”面板均可查看/管理运行日志。日志面板支持按分类筛选、复制全部、单条删除、一键“清除日志”（同时删掉面板与磁盘 `app.log` 历史），以及关闭“持久化保存到磁盘”开关（仅在面板内存中保留，不落盘，关掉软件或删除对应队列条目后即清除）。默认情况下每次启动会在 `logs/` 子目录写入低频运行日志：
+<details>
+<summary><strong>Build from source &amp; safe dev flags</strong></summary>
 
-- `app.log`：启动、正常退出及少量关键生命周期信息；单文件上限 5 MiB，最多保留 3 份轮转备份。上传时每个视频只写很少几行：
-  - `job_start`：开始时间、文件名、大小；`resumed_bytes` 大于 0 表示是接着之前的进度传的。
-  - `job_sent`：**结束时间**（`finished_at`，本机时区）、**耗时**（`elapsed`）、**平均速度**（`avg_speed`）和本次实际传出的字节数（`sent_bytes`）。耗时从开始上传算起，包括自动重试的等待，不包括暂停期间的空闲；断点续传时只统计这一次传的部分。
-  - `queue_stop`：队列每次停下（传完、暂停、退出）时的汇总：本次共发送几个、总字节数、总上传耗时和整体平均速度。
-  - 失败、取消或暂停的视频写一行 `job_attempt_end`，带这一段的 `elapsed`。
-
-  日志里会出现视频的文件名（不含目录），发给别人前请留意。
-- `crash-*.log`：接收 Go runtime 能捕获的未处理 panic 或致命错误；正常运行且内容为空时自动删除。
-- `run-state.json`：运行 ID、系统 / 架构、进程号和起止时间，用于判断上一次是否正常关闭。
-
-应用日志不会主动记录 Bot Token、API Hash、代理密码或 session，常见凭据格式在写入前还会脱敏；应用也不会自动上传任何日志。`crash-*.log` 是 Go runtime 原样写入的故障现场，无法经过脱敏，发给别人前请先自行检查。
-
-如果 Windows 上再次出现窗口无提示消失，请保留该时间段的 `app.log` 和对应的 `crash-*.log`，并同时查看“可靠性监视器”或“事件查看器 → Windows 日志 → 应用程序”。原生图形驱动崩溃、系统重启、注销或外部程序终止进程不一定能写入 Go 的崩溃文件，Windows 事件记录可作补充。
-
-## 设计说明
-
-- **为什么用 Bot**：只用 Bot 身份，不登录个人账号。个人账号的 Premium 不会转移给 Bot，Telegram 目前也不支持 Premium Bot。
-- **分片与并发**：单个文件内部使用 Telegram 允许的最大 `512 KiB` 分片，并按所选档位并发；文件之间严格串行，既不改变频道消息顺序，也更适合高带宽、高延迟的链路。
-- **界面**：界面是一个内嵌的网页（`internal/webui/`，纯 HTML / CSS / JavaScript，没有构建步骤和第三方依赖），显示在系统自带的 WebView 里——macOS 是 WKWebView，Windows 是 WebView2。页面从内存加载，通过 WebView 的消息通道和 Go 通信，不监听任何网络端口。文字用系统字体，跟随系统的浅色 / 深色外观。
-- **界面和逻辑分离**：连接、队列、定时、限速和更新的规则都在 `internal/service/`，界面只负责显示状态和发出请求；队列变化只把有变动的行发给界面。
-- **图标**：源文件是 `packaging/icon/icon.svg`，其他尺寸和格式由它生成，见 [`packaging/icon/README.md`](packaging/icon/README.md)。
-
-## 从源码构建
-
-要求 Go 1.26 或更新版本（以 `go.mod` 为准）。macOS 需要 Xcode 命令行工具（窗口是一小段 Objective-C）；Windows 不需要 C 编译器。
-
-macOS（`GOARCH=amd64` 可在 Apple 芯片上构建 Intel 版本）：
+Requires **Go 1.26+**. macOS needs Xcode Command Line Tools (tiny Objective-C `WKWebView` shim); Windows requires **no C compiler** (`CGO_ENABLED=0`).
 
 ```bash
+# macOS (set GOARCH=amd64 to cross-build Intel on Apple Silicon)
 ./scripts/build.sh
 open build/arm64/TelegramVideoUploader.app
 ```
 
-Windows PowerShell：
-
 ```powershell
+# Windows PowerShell
 ./scripts/build.ps1
 ./build/TelegramVideoUploader.exe
 ```
 
-版本号只在根目录的 `VERSION` 文件维护：构建脚本把它注入程序（`buildinfo.Version`）和 macOS 的 `Info.plist`，`scripts/check-version.sh [tag]` 校验格式以及（可选的）发布 tag 是否一致。
-
-开发时有三个不需要 Telegram 凭据的运行方式：
+Credential-free development modes (use an isolated temp directory; never touch real queues, settings, or keyring):
 
 ```bash
-go run ./cmd/tg-video-uploader --demo                              # 示例视频 + 模拟的 Telegram
-go run ./cmd/tg-video-uploader --demo --dev-http 127.0.0.1:4599    # 在普通浏览器里调试界面
-go run ./cmd/tg-video-uploader --smoke                             # 自检：打开窗口、确认界面加载后退出
+go run ./cmd/tg-video-uploader --demo                           # Sample videos + simulated Telegram
+go run ./cmd/tg-video-uploader --demo --dev-http 127.0.0.1:4599 # Loopback browser preview (unauthenticated, dev only)
+go run ./cmd/tg-video-uploader --smoke                          # Open window, confirm UI loads, exit
 ```
 
-`--demo` 和 `--smoke` 使用临时数据目录，不会读写真实的队列、设置和系统凭据库。`--dev-http` 只允许回环地址，且没有任何鉴权，只用于开发。
+</details>
 
-## 验证与持续集成
+<details>
+<summary><strong>CI matrix &amp; maintainer release notes</strong></summary>
+
+| Job | Runner | Checks |
+| :--- | :--- | :--- |
+| Lint and test | Linux | `check-version.sh`, `gofmt -l .`, `go mod verify`, `go mod tidy -diff`, `go vet ./...` (Linux &amp; Windows), `go test -race ./...`, `staticcheck@v0.8.2` |
+| macOS | `macos-15` | `go vet`, `go test`, builds arm64 &amp; x86_64 zips (12 MiB budget), runs `--version` &amp; `--smoke` |
+| Windows | `windows-latest` | `go vet`, `go test`, pure-Go exe build (30 MiB budget), runs `--smoke` against WebView2 |
+| Vulnerability scan | Linux | Weekly &amp; per-run `govulncheck@v1.9.0` for `windows/amd64` and `darwin/arm64` (advisory) |
+
+Release steps (maintainers): keep `VERSION` and `internal/buildinfo/buildinfo.go` in sync (checked by tests), merge to `main` to refresh `nightly`, or push tag `vX.Y.Z` to publish a stable release with `SHA256SUMS`. Keep asset filenames unchanged because the in-app updater depends on them.
+
+</details>
+
+### Contributing
+
+Bug reports and focused feature suggestions are welcome via [GitHub Issues](https://github.com/Jaaayden/telegram-uploader/issues). For larger PRs, please open an Issue first to align on scope. Before submitting a PR, run the CI checks locally:
 
 ```bash
-go test -race ./...
-go vet ./...
-GOOS=windows go vet ./...
+./scripts/check-version.sh && gofmt -l . && go vet ./... && GOOS=windows GOARCH=amd64 go vet ./... && go test -race ./...
 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
-go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
-./scripts/check-version.sh
 ```
 
-离线测试覆盖自然排序、MP4 元数据、队列恢复、逐项 / 全部取消、待确认消息、跨卷安全移动、加密 session、限速、更新的下载校验与替换、连接重试和定时启动等关键路径。真实 Telegram 端到端测试必须由使用者在本机输入自己的凭据完成；**不要把凭据提交到仓库或发送到聊天中**。
+Real Telegram end-to-end testing must be performed locally with your own credentials — **never commit tokens, API hashes, sessions, or unredacted crash logs**. For security issues, please avoid posting details in public Issues and report privately via GitHub Security Advisories if enabled, or ask the maintainer for a private channel first.
 
-GitHub Actions 的分工：
+---
 
-| 检查 | 运行位置 | 内容 |
-| --- | --- | --- |
-| Lint and test | Linux | gofmt、`go mod tidy`、版本格式、全部包的 `go vet`（含交叉检查 Windows）、`go test -race`、staticcheck |
-| macOS | 一台 Apple 芯片 runner | `go vet`、`go test`，构建并打包 arm64 和 x86_64 两个应用，对打包结果运行 `--smoke` |
-| Windows | 原生 runner | `go vet`、`go test`，纯 Go 构建，对 exe 运行 `--smoke`（真实的 WebView2 窗口） |
-| Vulnerability scan | Linux | 按 Windows 和 macOS 的代码路径运行 `govulncheck`；每次运行和每周一次，新公告不会阻塞发版 |
+## Acknowledgements
 
-同一个 PR 有新推送时，旧的运行会被取消。
+- [`gotd/td`](https://github.com/gotd/td) (`v0.166.1`, MIT) — pure-Go Telegram MTProto client and uploader.
+- [`Eyevinn/mp4ff`](https://github.com/Eyevinn/mp4ff) (`v0.63.0`, MIT) — MP4 metadata parsing and container diagnostics.
+- [`wailsapp/go-webview2`](https://github.com/wailsapp/go-webview2) (`v1.0.23`, MIT) — pure-Go Windows WebView2 bindings.
+- [`zalando/go-keyring`](https://github.com/zalando/go-keyring) (`v0.2.8`, MIT) — cross-platform OS keyring access.
+- [`golang.org/x/net`](https://pkg.go.dev/golang.org/x/net) (`v0.63.0`, BSD-3-Clause) &amp; [`golang.org/x/sys`](https://pkg.go.dev/golang.org/x/sys) (`v0.50.0`, BSD-3-Clause) — SOCKS5 proxy and OS runtime helpers.
+- System WebViews: Apple `WKWebView` (macOS) and Microsoft Edge `WebView2` (Windows).
+- App icon: original vector artwork at [`packaging/icon/icon.svg`](./packaging/icon/icon.svg).
 
-## 发布流程
+---
 
-1. 更新根目录的 `VERSION` 和 `internal/buildinfo/buildinfo.go` 里的默认值（测试会检查两者一致）。
-2. 合并到 `main` 后，CI 自动更新滚动的 `nightly` 预发布。
-3. 打 `vX.Y.Z` tag 并推送，CI 会校验 tag 与版本一致，构建三个平台的产物，生成 `SHA256SUMS` 并创建正式 Release。
+## License
 
-应用内更新依赖发布里的文件名（`TelegramVideoUploader-macos-arm64.zip`、`TelegramVideoUploader-macos-x86_64.zip`、`TelegramVideoUploader-windows-amd64.exe`）和 `SHA256SUMS`，不要改名。更新只看“最新的正式 Release”，`nightly` 预发布不会被推送给用户。
+Licensed under the [**MIT + No Capture License (`MITNC-1.1`)**](./LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`, source-available — not OSI Open Source). Anyone except an Excluded Party may freely use, copy, modify, distribute, and use this software commercially, provided copyright, license notices, and Section 2 remain intact; AI labs that train on public works while applying asymmetric research restrictions or VIP gating are excluded from license rights and text-and-data-mining uses. Provided "as is", without warranty.
