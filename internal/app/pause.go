@@ -23,12 +23,21 @@ func (c *Controller) Pause() error {
 	}
 	wasPaused := c.paused
 	wasRequested := c.pauseRequested
-	var cancelRetryWait context.CancelFunc
+	var cancels []context.CancelFunc
 	c.paused = true
 	if c.running {
 		c.pauseRequested = true
-		if c.retryWaitActive {
-			cancelRetryWait = c.activeCancel
+		if c.lookaheadCancel != nil {
+			cancels = append(cancels, c.lookaheadCancel)
+		}
+		if len(c.activeJobs) > 0 {
+			for _, st := range c.activeJobs {
+				if st.retryWait && st.cancel != nil {
+					cancels = append(cancels, st.cancel)
+				}
+			}
+		} else if c.retryWaitActive && c.activeCancel != nil {
+			cancels = append(cancels, c.activeCancel)
 		}
 	}
 	stateChanged := !wasPaused || wasRequested != c.pauseRequested
@@ -55,18 +64,18 @@ func (c *Controller) Pause() error {
 		return err
 	}
 	// A normal upload remains a soft pause and is allowed to finish. Waiting
-	// after a failed pre-send attempt is different: no Telegram request is in
-	// flight, so interrupt the backoff immediately and leave the job
-	// recoverable instead of making Pause wait for the longest retry delay.
-	if cancelRetryWait != nil {
-		cancelRetryWait()
+	// after a failed pre-send attempt or running a lookahead pre-upload is
+	// different: stop them immediately so Pause never wastes bandwidth or waits
+	// for a long retry backoff.
+	for _, cancel := range cancels {
+		cancel()
 	}
 	return nil
 }
 
-// PauseNow pauses the queue and stops the file that is uploading right away
-// instead of letting it finish. The file stays runnable ("interrupted") and
-// keeps its resume state, so Start continues it — from where it stopped if
+// PauseNow pauses the queue and stops the file(s) that are uploading right away
+// instead of letting them finish. The files stay runnable ("interrupted") and
+// keep their resume state, so Start continues them — from where they stopped if
 // Telegram still has the uploaded parts, otherwise from the beginning.
 //
 // A file whose message is already being submitted is never interrupted: the
@@ -77,18 +86,32 @@ func (c *Controller) PauseNow() error {
 		return err
 	}
 	c.mu.Lock()
-	var cancel context.CancelFunc
-	if c.running && c.activeID != "" && c.activeAttempt != 0 {
+	var cancels []context.CancelFunc
+	if c.lookaheadCancel != nil {
+		cancels = append(cancels, c.lookaheadCancel)
+	}
+	if c.running && len(c.activeJobs) > 0 {
+		for id, st := range c.activeJobs {
+			if index := findJobIndexLocked(c.jobs, id); index >= 0 && c.jobs[index].State == model.JobUploading {
+				st.interrupt = true
+				if st.cancel != nil {
+					cancels = append(cancels, st.cancel)
+				}
+			}
+		}
+	} else if c.running && c.activeID != "" && c.activeAttempt != 0 {
 		if index := findJobIndexLocked(c.jobs, c.activeID); index >= 0 && c.jobs[index].State == model.JobUploading {
 			// Recorded under the same lock prepareSendForAttempt takes, so the
 			// attempt either sees this and refuses to send, or has already
 			// become JobSending and is left alone.
 			c.interruptAttempt = c.activeAttempt
-			cancel = c.activeCancel
+			if c.activeCancel != nil {
+				cancels = append(cancels, c.activeCancel)
+			}
 		}
 	}
 	c.mu.Unlock()
-	if cancel != nil {
+	for _, cancel := range cancels {
 		cancel()
 	}
 	return nil

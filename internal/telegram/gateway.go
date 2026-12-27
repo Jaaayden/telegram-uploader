@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gotd/td/session"
+	"github.com/gotd/td/tg"
 
 	"github.com/Jaaayden/telegram-uploader/internal/model"
 )
@@ -41,17 +42,26 @@ type Config struct {
 }
 
 const (
+	// UploadConcurrencyAuto dynamically adapts part concurrency between
+	// AutoConcurrencyMin and AutoConcurrencyMax based on measured throughput,
+	// latency, rate limits, and server errors.
+	UploadConcurrencyAuto = 0
+	// DefaultAutoConcurrencyInitial is the gentle starting concurrency for a
+	// fresh auto session before probing finds the link's sweet spot.
+	DefaultAutoConcurrencyInitial = 6
+	// AutoConcurrencyMin and AutoConcurrencyMax bound adaptive concurrency.
+	AutoConcurrencyMin = 2
+	AutoConcurrencyMax = 16
 	// UploadConcurrencyCompatibility minimizes simultaneous Telegram
 	// connections for restrictive proxies and unstable networks.
 	UploadConcurrencyCompatibility = 4
-	// UploadConcurrencyBalanced is the default. With 512 KiB parts it keeps up
-	// to 4 MiB in flight, which is a better fit for high-bandwidth/high-latency
-	// links than the previous four-part limit.
+	// UploadConcurrencyBalanced keeps up to 4 MiB in flight with 512 KiB parts,
+	// which fits typical high-bandwidth/high-latency links.
 	UploadConcurrencyBalanced = 8
 	// UploadConcurrencyFast trades additional connections and memory for a
 	// larger in-flight window. The UI deliberately exposes no unbounded value.
 	UploadConcurrencyFast    = 12
-	DefaultUploadConcurrency = UploadConcurrencyBalanced
+	DefaultUploadConcurrency = UploadConcurrencyAuto
 )
 
 type ConnectionState string
@@ -75,9 +85,10 @@ type BindingEvent struct {
 }
 
 type Events struct {
-	OnConnectionState func(ConnectionState)
-	OnConnectionError func(error)
-	OnFloodWait       func(time.Duration)
+	OnConnectionState   func(ConnectionState)
+	OnConnectionError   func(error)
+	OnFloodWait         func(time.Duration)
+	OnConcurrencyChange func(int)
 }
 
 type UploadRequest struct {
@@ -101,6 +112,36 @@ type UploadRequest struct {
 	// messages.sendMedia request. Returning an error guarantees that no channel
 	// message is submitted.
 	BeforeSend func() error
+}
+
+// PreparedUpload is an uploaded video whose parts Telegram has confirmed, ready
+// to be committed with CommitPreparedVideo. It holds no open file handles or
+// request context.
+type PreparedUpload struct {
+	inputFile    tg.InputFileClass
+	fileID       int64
+	size         int64
+	name         string
+	path         string
+	resumedParts int
+	repair       func(ctx context.Context, filePath string, openFile *os.File, onRepair func(int64, int64)) error
+	onCheckpoint func(ResumeToken)
+}
+
+// ConcurrentStageGateway is implemented by AlbumGateways that share a global
+// part-concurrency pool and can safely stage multiple small album members at
+// once.
+type ConcurrentStageGateway interface {
+	AlbumGateway
+	MaxConcurrentSmallStages() int
+}
+
+// PreuploadGateway separates side-effect-free part transfer from ordered
+// channel message submission so the next single video can overlap transfer with
+// the current video's send slot and messages.sendMedia RPC.
+type PreuploadGateway interface {
+	PreuploadVideo(context.Context, UploadRequest, func(model.Progress)) (*PreparedUpload, error)
+	CommitPreparedVideo(context.Context, *PreparedUpload, UploadRequest) (int, error)
 }
 
 // Gateway is the transport boundary used by the queue controller. The real

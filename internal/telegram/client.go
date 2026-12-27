@@ -19,11 +19,24 @@ import (
 	"github.com/gotd/td/telegram/updates"
 	updateshook "github.com/gotd/td/telegram/updates/hook"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"golang.org/x/net/proxy"
 
 	"github.com/Jaaayden/telegram-uploader/internal/buildinfo"
 	"github.com/Jaaayden/telegram-uploader/internal/model"
 )
+
+const (
+	channelCacheTTL = 5 * time.Minute
+	// maxConcurrentSmallStages caps simultaneous small-file StageVideo calls
+	// sharing the global adaptive part pool.
+	maxConcurrentSmallStages = 4
+)
+
+type cachedChannel struct {
+	channel     model.Channel
+	validatedAt time.Time
+}
 
 type Client struct {
 	cfg    Config
@@ -67,13 +80,14 @@ type Client struct {
 	bindingValidationGeneration uint64
 	binding                     chan BindingEvent
 
-	uploadSem chan struct{}
-	// uploadConcurrency is read once for each video. The connection pool is
-	// created at the largest supported profile and grows lazily, so changing
-	// this value does not require reconnecting Telegram.
-	uploadConcurrency int
-	sendMu            sync.Mutex
-	lastSend          time.Time
+	// concurrency governs total in-flight upload parts across all active files
+	// (single uploads, lookahead pre-uploads, and concurrent album staging).
+	// The connection pool is created at AutoConcurrencyMax and grows lazily.
+	concurrency    *concurrencyController
+	channelCacheMu sync.Mutex
+	channelCache   map[int64]cachedChannel
+	sendMu         sync.Mutex
+	lastSend       time.Time
 }
 
 func NewClient(cfg Config, events Events) (*Client, error) {
@@ -92,15 +106,20 @@ func NewClient(cfg Config, events Events) (*Client, error) {
 	cfg.UploadConcurrency = normalizeUploadConcurrency(cfg.UploadConcurrency)
 
 	c := &Client{
-		cfg:               cfg,
-		events:            events,
-		ready:             make(chan struct{}),
-		runDone:           make(chan struct{}),
-		binding:           make(chan BindingEvent, 4),
-		uploadSem:         make(chan struct{}, 1),
-		uploadConcurrency: cfg.UploadConcurrency,
+		cfg:          cfg,
+		events:       events,
+		ready:        make(chan struct{}),
+		runDone:      make(chan struct{}),
+		binding:      make(chan BindingEvent, 4),
+		channelCache: make(map[int64]cachedChannel),
 	}
-	c.flood = &floodGate{onWait: events.OnFloodWait}
+	c.concurrency = newConcurrencyController(cfg.UploadConcurrency, cfg.RateLimiter, events.OnConcurrencyChange)
+	c.flood = &floodGate{onWait: func(wait time.Duration) {
+		c.concurrency.RecordBackoff("flood_wait")
+		if events.OnFloodWait != nil {
+			events.OnFloodWait(wait)
+		}
+	}}
 
 	resolver, err := resolverFor(cfg.Proxy)
 	if err != nil {
@@ -415,27 +434,32 @@ func (c *Client) beginRequest(ctx context.Context) (context.Context, func(), err
 
 func normalizeUploadConcurrency(value int) int {
 	switch value {
-	case UploadConcurrencyCompatibility, UploadConcurrencyBalanced, UploadConcurrencyFast:
+	case UploadConcurrencyAuto, UploadConcurrencyCompatibility, UploadConcurrencyBalanced, UploadConcurrencyFast:
 		return value
 	default:
 		return DefaultUploadConcurrency
 	}
 }
 
-// SetUploadConcurrency changes the part concurrency used by the next video.
-// It returns the normalized supported value that was applied.
+// SetUploadConcurrency changes the concurrency mode (0 for adaptive auto, or
+// 4/8/12 fixed) immediately, including for active uploads.
 func (c *Client) SetUploadConcurrency(value int) int {
-	value = normalizeUploadConcurrency(value)
-	c.mu.Lock()
-	c.uploadConcurrency = value
-	c.mu.Unlock()
-	return value
+	return c.concurrency.SetMode(value)
 }
 
 func (c *Client) currentUploadConcurrency() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return normalizeUploadConcurrency(c.uploadConcurrency)
+	return c.concurrency.Mode()
+}
+
+// EffectiveUploadConcurrency returns the current active part-concurrency limit.
+func (c *Client) EffectiveUploadConcurrency() int {
+	return c.concurrency.Effective()
+}
+
+// MaxConcurrentSmallStages returns how many small album members may stage
+// concurrently while sharing the global part-concurrency pool.
+func (c *Client) MaxConcurrentSmallStages() int {
+	return maxConcurrentSmallStages
 }
 
 func (c *Client) WaitReady(ctx context.Context) (Identity, error) {
@@ -602,7 +626,74 @@ func (c *Client) ValidateChannel(ctx context.Context, channel model.Channel) (mo
 		return model.Channel{}, err
 	}
 	defer release()
-	return c.validateChannel(requestCtx, channel)
+	resolved, err := c.validateChannel(requestCtx, channel)
+	if err == nil {
+		c.cacheChannel(resolved)
+	}
+	return resolved, err
+}
+
+func (c *Client) validateChannelCached(ctx context.Context, channel model.Channel) (model.Channel, error) {
+	if channel.ID != 0 {
+		c.channelCacheMu.Lock()
+		entry, ok := c.channelCache[channel.ID]
+		c.channelCacheMu.Unlock()
+		if ok && time.Since(entry.validatedAt) < channelCacheTTL {
+			return entry.channel, nil
+		}
+	}
+	resolved, err := c.validateChannel(ctx, channel)
+	if err == nil {
+		c.cacheChannel(resolved)
+	}
+	return resolved, err
+}
+
+func (c *Client) cacheChannel(channel model.Channel) {
+	if channel.ID == 0 {
+		return
+	}
+	c.channelCacheMu.Lock()
+	c.channelCache[channel.ID] = cachedChannel{
+		channel:     channel,
+		validatedAt: time.Now(),
+	}
+	c.channelCacheMu.Unlock()
+}
+
+func (c *Client) invalidateChannelCache(channelID int64) {
+	if channelID == 0 {
+		return
+	}
+	c.channelCacheMu.Lock()
+	delete(c.channelCache, channelID)
+	c.channelCacheMu.Unlock()
+}
+
+func isChannelInvalidationError(err error) bool {
+	rpcErr, ok := tgerr.As(err)
+	if !ok || !rpcErr.IsCodeOneOf(400, 403) {
+		return false
+	}
+	switch rpcErr.Type {
+	case "CHANNEL_INVALID",
+		"CHANNEL_PRIVATE",
+		"CHAT_ADMIN_REQUIRED",
+		"CHAT_WRITE_FORBIDDEN",
+		"PEER_ID_INVALID",
+		"USER_BANNED_IN_CHANNEL":
+		return true
+	}
+	switch rpcErr.Message {
+	case "CHANNEL_INVALID",
+		"CHANNEL_PRIVATE",
+		"CHAT_ADMIN_REQUIRED",
+		"CHAT_WRITE_FORBIDDEN",
+		"PEER_ID_INVALID",
+		"USER_BANNED_IN_CHANNEL":
+		return true
+	}
+	return false
 }
 
 // validateChannel performs the actual API calls using an already-admitted

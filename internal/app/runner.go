@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Jaaayden/telegram-uploader/internal/diagnostics"
@@ -128,10 +129,16 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 	runDone := c.runDone
 	c.mu.RUnlock()
 	var stats uploadStats
+	var stagedMetricsMu sync.Mutex
 	stagedMetrics := make(map[string]stagedTransfer)
 	restaged := make(map[string]bool)
+	var lookahead *preuploadHandle
 	runBegan := time.Now()
 	defer func() {
+		if lookahead != nil {
+			lookahead.abort()
+			lookahead = nil
+		}
 		c.mu.Lock()
 		c.running = false
 		if c.pauseRequested {
@@ -143,6 +150,9 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 		c.activeCancel = nil
 		c.activeAttempt = 0
 		c.retryWaitActive = false
+		clear(c.activeJobs)
+		clear(c.cancelledJobs)
+		c.lookaheadCancel = nil
 		c.allCancel = nil
 		c.cancelJobID = ""
 		c.cancelAllRequested = false
@@ -196,15 +206,62 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 		case workNone:
 			return
 		case workSendAlbum:
+			if lookahead != nil {
+				lookahead.abort()
+				lookahead = nil
+			}
 			if !c.runSendAlbum(ctx, work.groupID, work.channel, &stats, stagedMetrics, restaged) {
 				return
 			}
 			continue
+		case workStageAlbumBatch:
+			if lookahead != nil {
+				lookahead.abort()
+				lookahead = nil
+			}
+			if !c.runStageAlbumBatch(ctx, work.groupID, work.batch, work.channel, work.concurrency, stagedMetrics, &stagedMetricsMu) {
+				return
+			}
+			continue
+		case workStageAlbumMember:
+			if lookahead != nil {
+				lookahead.abort()
+				lookahead = nil
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return
 		}
 		job, channel, stage := work.job, work.channel, work.kind == workStageAlbumMember
+
+		if !stage && lookahead != nil && !lookahead.matches(job, channel) {
+			lookahead.abort()
+			lookahead = nil
+		}
+
+		var nextLookaheadMu sync.Mutex
+		var nextLookahead *preuploadHandle
+		var maybeStartNext func()
+		if !stage {
+			if preGateway, canPreupload := c.currentGateway().(tgtransport.PreuploadGateway); canPreupload {
+				if nextJob, nextCh, hasNext := c.peekNextSingle(job.ID); hasNext {
+					maybeStartNext = func() {
+						if ctx.Err() != nil || c.queuePaused() || c.cancelAllRequestedLocked() {
+							return
+						}
+						nextLookaheadMu.Lock()
+						defer nextLookaheadMu.Unlock()
+						if nextLookahead != nil {
+							return
+						}
+						nextLookahead = c.startLookahead(ctx, nextJob, nextCh, preGateway)
+					}
+					if job.Size <= tgtransport.BigFileThreshold && nextJob.Size <= tgtransport.BigFileThreshold {
+						maybeStartNext()
+					}
+				}
+			}
+		}
 
 		jobCtx, jobCancel := context.WithCancel(ctx)
 		// Bytes a previous attempt already got to Telegram are not sent again,
@@ -219,16 +276,34 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 		)
 		jobBegan := time.Now()
 		var (
-			messageID int
-			staged    model.StagedMedia
-			err       error
+			messageID          int
+			staged             model.StagedMedia
+			err                error
+			overrideJobElapsed time.Duration
 		)
 		if stage {
 			staged, err = c.stageJobWithRetry(jobCtx, job, channel, jobCancel)
 		} else {
-			messageID, err = c.uploadJobWithRetry(jobCtx, job, channel, jobCancel)
+			usedLookahead := false
+			if lookahead != nil {
+				currentLookahead := lookahead
+				lookahead = nil
+				if preGateway, canPreupload := c.currentGateway().(tgtransport.PreuploadGateway); canPreupload {
+					messageID, overrideJobElapsed, usedLookahead, err = c.commitLookaheadJob(
+						jobCtx, job, channel, jobCancel, currentLookahead, preGateway, maybeStartNext,
+					)
+				} else {
+					currentLookahead.abort()
+				}
+			}
+			if !usedLookahead {
+				messageID, err = c.uploadJobWithRetryHook(jobCtx, job, channel, jobCancel, maybeStartNext)
+			}
 		}
 		jobElapsed := time.Since(jobBegan)
+		if overrideJobElapsed > 0 {
+			jobElapsed = overrideJobElapsed
+		}
 		jobContextCancelled := jobCtx.Err() != nil
 
 		c.mu.Lock()
@@ -243,16 +318,38 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 		c.mu.Unlock()
 		jobCancel()
 
+		nextLookaheadMu.Lock()
+		startedNext := nextLookahead
+		nextLookahead = nil
+		nextLookaheadMu.Unlock()
+
 		if err != nil {
-			if !c.handleTransferAttemptError(ctx, job, jobElapsed, err, cancelCurrent, cancelAll, jobContextCancelled) {
+			keepRunning := c.handleTransferAttemptError(ctx, job, jobElapsed, err, cancelCurrent, cancelAll, jobContextCancelled)
+			if !keepRunning {
+				if startedNext != nil {
+					startedNext.abort()
+				}
 				return
+			}
+			if startedNext != nil && !c.queuePaused() && ctx.Err() == nil {
+				lookahead = startedNext
+			} else if startedNext != nil {
+				startedNext.abort()
 			}
 			continue
 		}
 
+		if startedNext != nil && !c.queuePaused() && ctx.Err() == nil {
+			lookahead = startedNext
+		} else if startedNext != nil {
+			startedNext.abort()
+		}
+
 		sentBytes := max(job.Size-resumedBytes, 0)
 		if stage {
+			stagedMetricsMu.Lock()
 			stagedMetrics[job.ID] = stagedTransfer{bytes: sentBytes, elapsed: jobElapsed}
+			stagedMetricsMu.Unlock()
 			_ = diagnostics.Logf(
 				"job_staged id=%s name=%q size=%d sent_bytes=%d elapsed=%s",
 				job.ID, job.Name, job.Size, sentBytes, formatElapsed(jobElapsed),
@@ -610,20 +707,23 @@ const (
 	workNone workKind = iota
 	workUploadSingle
 	workStageAlbumMember
+	workStageAlbumBatch
 	workSendAlbum
 )
 
 type queueWork struct {
-	kind    workKind
-	job     model.Job
-	channel model.Channel
-	groupID string
+	kind        workKind
+	job         model.Job
+	batch       []model.Job
+	concurrency int
+	channel     model.Channel
+	groupID     string
 }
 
 func (c *Controller) nextWork(supportsAlbum bool) queueWork {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
 	if c.paused || c.pauseRequested {
+		c.mu.RUnlock()
 		return queueWork{kind: workNone}
 	}
 	var first *model.Job
@@ -634,16 +734,23 @@ func (c *Controller) nextWork(supportsAlbum bool) queueWork {
 		}
 	}
 	if first == nil {
+		c.mu.RUnlock()
 		return queueWork{kind: workNone}
 	}
 	if first.GroupID == "" || !supportsAlbum {
-		return queueWork{
+		work := queueWork{
 			kind:    workUploadSingle,
 			job:     *first,
 			channel: c.channel,
 		}
+		c.mu.RUnlock()
+		return work
 	}
 	members := collectRunnableGroupLocked(c.jobs, first.GroupID)
+	channel := c.channel
+	groupID := first.GroupID
+	gateway := c.gateway
+	c.mu.RUnlock()
 	if len(members) == 0 {
 		return queueWork{kind: workNone}
 	}
@@ -651,23 +758,48 @@ func (c *Controller) nextWork(supportsAlbum bool) queueWork {
 		return queueWork{
 			kind:    workUploadSingle,
 			job:     members[0],
-			channel: c.channel,
+			channel: channel,
 		}
 	}
-	for _, member := range members {
+	firstUnstaged := -1
+	for i, member := range members {
 		if member.Staged == nil {
-			return queueWork{
-				kind:    workStageAlbumMember,
-				job:     member,
-				channel: c.channel,
-				groupID: first.GroupID,
+			firstUnstaged = i
+			break
+		}
+	}
+	if firstUnstaged < 0 {
+		return queueWork{
+			kind:    workSendAlbum,
+			channel: channel,
+			groupID: groupID,
+		}
+	}
+	if cg, ok := gateway.(tgtransport.ConcurrentStageGateway); ok {
+		if maxConc := cg.MaxConcurrentSmallStages(); maxConc > 1 && members[firstUnstaged].Size <= tgtransport.BigFileThreshold {
+			var batch []model.Job
+			for _, member := range members[firstUnstaged:] {
+				if member.Staged != nil || member.Size > tgtransport.BigFileThreshold {
+					break
+				}
+				batch = append(batch, member)
+			}
+			if len(batch) >= 2 {
+				return queueWork{
+					kind:        workStageAlbumBatch,
+					batch:       batch,
+					concurrency: maxConc,
+					channel:     channel,
+					groupID:     groupID,
+				}
 			}
 		}
 	}
 	return queueWork{
-		kind:    workSendAlbum,
-		channel: c.channel,
-		groupID: first.GroupID,
+		kind:    workStageAlbumMember,
+		job:     members[firstUnstaged],
+		channel: channel,
+		groupID: groupID,
 	}
 }
 
@@ -690,7 +822,7 @@ func (c *Controller) applyProgressForAttempt(jobID string, attemptID uint64, pro
 		c.mu.Unlock()
 		return
 	}
-	if attemptID != 0 && (c.activeID != jobID || c.activeAttempt != attemptID) {
+	if !c.isActiveAttemptLocked(jobID, attemptID) {
 		c.mu.Unlock()
 		return
 	}
@@ -723,7 +855,7 @@ func (c *Controller) applyProgressForAttempt(jobID string, attemptID uint64, pro
 func (c *Controller) applyCheckpoint(jobID string, attemptID uint64, token tgtransport.ResumeToken) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.activeID != jobID || c.activeAttempt != attemptID {
+	if !c.isActiveAttemptLocked(jobID, attemptID) {
 		return
 	}
 	index := findJobIndexLocked(c.jobs, jobID)
@@ -752,7 +884,7 @@ func (c *Controller) applyRepairProgress(jobID string, attemptID uint64, done, t
 	note := fmt.Sprintf("Telegram 清理了之前上传的部分，正在补传 %d%%", min(done*100/total, 100))
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.activeID != jobID || c.activeAttempt != attemptID {
+	if !c.isActiveAttemptLocked(jobID, attemptID) {
 		return
 	}
 	index := findJobIndexLocked(c.jobs, jobID)
@@ -770,7 +902,7 @@ func (c *Controller) prepareSendForAttempt(jobID string, attemptID uint64) error
 		c.mu.Unlock()
 		return errors.New("消息提交前上传队列发生了变化")
 	}
-	if c.activeID != jobID || c.activeAttempt != attemptID {
+	if !c.isActiveAttemptLocked(jobID, attemptID) {
 		c.mu.Unlock()
 		return errors.New("消息提交前上传任务已失效")
 	}

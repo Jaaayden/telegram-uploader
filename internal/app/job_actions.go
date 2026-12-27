@@ -40,7 +40,23 @@ func (c *Controller) CancelJob(id string) error {
 		c.mu.Unlock()
 		return errors.New("该任务正在取消并删除")
 	}
-	if len(c.activeBatch) > 0 && c.isActiveLocked(id) {
+	if st, ok := c.activeJobs[id]; ok {
+		if c.jobs[index].State == model.JobUploading || (c.jobs[index].State == model.JobQueued && st.retryWait) {
+			if st.cancel == nil {
+				c.mu.Unlock()
+				return errors.New("该任务当前无法取消")
+			}
+			c.cancelledJobs[id] = struct{}{}
+			cancel = st.cancel
+			c.notifyLocked()
+			c.mu.Unlock()
+			cancel()
+			return nil
+		}
+		c.mu.Unlock()
+		return errors.New("该任务正在合并提交中，不能单独取消")
+	}
+	if len(c.activeBatch) > 0 && c.isActiveLocked(id) && c.jobs[index].State == model.JobSending {
 		c.mu.Unlock()
 		return errors.New("该任务正在合并提交中，不能单独取消")
 	}
@@ -124,6 +140,7 @@ func (c *Controller) CancelAll() error {
 		}
 
 		var cancel context.CancelFunc
+		var lookaheadCancel context.CancelFunc
 		c.mu.Lock()
 		if c.queueRevision != revision {
 			c.mu.Unlock()
@@ -139,10 +156,14 @@ func (c *Controller) CancelAll() error {
 		c.pauseRequested = false
 		c.cancelAllRequested = true
 		cancel = c.allCancel
+		lookaheadCancel = c.lookaheadCancel
 		c.queueRevision++
 		c.lastError = ""
 		c.notifyLocked()
 		c.mu.Unlock()
+		if lookaheadCancel != nil {
+			lookaheadCancel()
+		}
 		if cancel != nil {
 			cancel()
 		}

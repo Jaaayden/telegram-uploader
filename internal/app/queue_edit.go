@@ -243,6 +243,50 @@ func (c *Controller) requestPendingRemovalLocked(id string) context.CancelFunc {
 // selected set means every active job is selected (the ClearQueue case).
 // c.mu must be held by the caller.
 func (c *Controller) requestActiveRemovalLocked(selected map[string]struct{}) ([]string, context.CancelFunc) {
+	if len(c.activeJobs) > 0 {
+		var pending []string
+		var cancels []context.CancelFunc
+		for id, st := range c.activeJobs {
+			if selected != nil {
+				if _, ok := selected[id]; !ok {
+					continue
+				}
+			}
+			index := findJobIndexLocked(c.jobs, id)
+			if index < 0 {
+				continue
+			}
+			state := c.jobs[index].State
+			if !pendingRemovalEligibleState(state) && !(state == model.JobQueued && st.retryWait) {
+				continue
+			}
+			if c.pendingRemoval == nil {
+				c.pendingRemoval = make(map[string]struct{})
+			}
+			c.pendingRemoval[id] = struct{}{}
+			if c.cancelledJobs == nil {
+				c.cancelledJobs = make(map[string]struct{})
+			}
+			c.cancelledJobs[id] = struct{}{}
+			pending = append(pending, id)
+			if st.cancel != nil {
+				cancels = append(cancels, st.cancel)
+			}
+		}
+		if len(pending) == 0 {
+			return nil, nil
+		}
+		c.notifyLocked()
+		var combined context.CancelFunc
+		if len(cancels) > 0 {
+			combined = func() {
+				for _, fn := range cancels {
+					fn()
+				}
+			}
+		}
+		return pending, combined
+	}
 	if len(c.activeBatch) > 0 {
 		var pending []string
 		for _, id := range c.activeBatch {
@@ -702,20 +746,26 @@ func (c *Controller) commitRemovalCandidate(
 
 func (c *Controller) preserveActiveProgressLocked(jobs []model.Job) {
 	// Progress callbacks intentionally do not advance queueRevision. Preserve
-	// the current active record when a structural edit was prepared from an
+	// all currently active records when a structural edit was prepared from an
 	// earlier snapshot, otherwise an edit completing just after Save could
-	// roll Uploaded/BytesPerSecond/attempt state back to stale values.
-	if c.activeID != "" {
-		if currentIndex := findJobIndexLocked(c.jobs, c.activeID); currentIndex >= 0 {
-			for index := range jobs {
-				if jobs[index].ID == c.activeID {
-					// Only progress fields are intentionally omitted from
-					// queueRevision. Keep the candidate's Position and all
-					// durable state so deletion/reindex edits remain coherent.
-					jobs[index].Uploaded = c.jobs[currentIndex].Uploaded
-					jobs[index].BytesPerSecond = c.jobs[currentIndex].BytesPerSecond
-					break
-				}
+	// roll Uploaded/BytesPerSecond back to stale values.
+	activeIDs := c.activeIDSetLocked()
+	if len(activeIDs) == 0 {
+		return
+	}
+	for id := range activeIDs {
+		currentIndex := findJobIndexLocked(c.jobs, id)
+		if currentIndex < 0 {
+			continue
+		}
+		for index := range jobs {
+			if jobs[index].ID == id {
+				// Only progress fields are intentionally omitted from
+				// queueRevision. Keep the candidate's Position and all
+				// durable state so deletion/reindex edits remain coherent.
+				jobs[index].Uploaded = c.jobs[currentIndex].Uploaded
+				jobs[index].BytesPerSecond = c.jobs[currentIndex].BytesPerSecond
+				break
 			}
 		}
 	}

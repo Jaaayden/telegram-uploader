@@ -476,6 +476,11 @@ type falsePartSaver struct {
 	calls int
 }
 
+func (f *falsePartSaver) UploadSaveFilePart(context.Context, *tg.UploadSaveFilePartRequest) (bool, error) {
+	f.calls++
+	return false, nil
+}
+
 func (f *falsePartSaver) UploadSaveBigFilePart(context.Context, *tg.UploadSaveBigFilePartRequest) (bool, error) {
 	f.calls++
 	return false, nil

@@ -36,18 +36,24 @@ var Channel = model.Channel{ID: 1000000001, AccessHash: 1, Title: "演示频道"
 
 // Client simulates uploads at a steady rate and honours the rate limiter.
 type Client struct {
-	limiter   *tgtransport.RateLimiter
-	binding   chan tgtransport.BindingEvent
-	mu        sync.Mutex
-	nextID    int
-	nextDocID int64
+	limiter     *tgtransport.RateLimiter
+	binding     chan tgtransport.BindingEvent
+	mu          sync.Mutex
+	concurrency int
+	nextID      int
+	nextDocID   int64
 }
 
 var _ tgtransport.AlbumGateway = (*Client)(nil)
 
 // NewClient matches the signature the service uses to build its transport.
 func NewClient(config tgtransport.Config, _ tgtransport.Events) *Client {
-	return &Client{limiter: config.RateLimiter, binding: make(chan tgtransport.BindingEvent, 1), nextID: 100}
+	return &Client{
+		limiter:     config.RateLimiter,
+		binding:     make(chan tgtransport.BindingEvent, 1),
+		concurrency: config.UploadConcurrency,
+		nextID:      100,
+	}
 }
 
 func (c *Client) Run(ctx context.Context) error {
@@ -82,7 +88,27 @@ func (c *Client) ValidateChannel(_ context.Context, channel model.Channel) (mode
 	return channel, nil
 }
 
-func (c *Client) SetUploadConcurrency(value int) int { return value }
+func (c *Client) SetUploadConcurrency(value int) int {
+	c.mu.Lock()
+	switch value {
+	case tgtransport.UploadConcurrencyAuto, tgtransport.UploadConcurrencyCompatibility, tgtransport.UploadConcurrencyBalanced, tgtransport.UploadConcurrencyFast:
+		c.concurrency = value
+	default:
+		c.concurrency = tgtransport.DefaultUploadConcurrency
+	}
+	got := c.concurrency
+	c.mu.Unlock()
+	return got
+}
+
+func (c *Client) EffectiveUploadConcurrency() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.concurrency == tgtransport.UploadConcurrencyAuto {
+		return tgtransport.DefaultAutoConcurrencyInitial
+	}
+	return c.concurrency
+}
 
 func (c *Client) UploadVideo(ctx context.Context, request tgtransport.UploadRequest, onProgress func(model.Progress)) (int, error) {
 	if err := c.simulateTransfer(ctx, request, onProgress); err != nil {

@@ -78,6 +78,15 @@ func (c *fakeClient) SetUploadConcurrency(value int) int {
 	return value
 }
 
+func (c *fakeClient) EffectiveUploadConcurrency() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.concurrency == tgtransport.UploadConcurrencyAuto {
+		return tgtransport.DefaultAutoConcurrencyInitial
+	}
+	return c.concurrency
+}
+
 func (c *fakeClient) UploadVideo(ctx context.Context, request tgtransport.UploadRequest, progress func(model.Progress)) (int, error) {
 	if c.upload != nil {
 		return c.upload(ctx, request, progress)
@@ -377,6 +386,18 @@ func TestUploadLimitIsLiveAndPersisted(t *testing.T) {
 		if _, err := h.call("setUploadLimit", map[string]int{"kbps": bad}); err == nil {
 			t.Fatalf("limit %d must be rejected", bad)
 		}
+	}
+	if _, err := h.call("setConcurrency", map[string]int{"value": 0}); err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	autoConc := client.concurrency
+	client.mu.Unlock()
+	if autoConc != 0 {
+		t.Fatalf("client auto concurrency = %d, want 0", autoConc)
+	}
+	if state := h.service.State(); state.Settings.Concurrency != 0 || state.Settings.EffectiveConcurrency != tgtransport.DefaultAutoConcurrencyInitial {
+		t.Fatalf("auto state = %+v, want concurrency=0 effective=%d", state.Settings, tgtransport.DefaultAutoConcurrencyInitial)
 	}
 	if _, err := h.call("setConcurrency", map[string]int{"value": 12}); err != nil {
 		t.Fatal(err)

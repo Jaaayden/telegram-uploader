@@ -24,11 +24,16 @@ const (
 	// also the protocol maximum, so throughput profiles vary concurrency rather
 	// than attempting to increase the part size.
 	uploadPartSize                    = uploader.MaximumPartSize
-	uploadConnectionPoolMaximum int64 = UploadConcurrencyFast
+	uploadConnectionPoolMaximum int64 = AutoConcurrencyMax
 	progressUpdateInterval            = 100 * time.Millisecond
 	// speedWindow is how far back the displayed transfer rate looks. A longer
 	// window is smoother; a lifetime average would hide slowdowns and speedups.
 	speedWindow = 5 * time.Second
+)
+
+var (
+	_ ConcurrentStageGateway = (*Client)(nil)
+	_ PreuploadGateway       = (*Client)(nil)
 )
 
 type speedSample struct {
@@ -188,6 +193,9 @@ func (p *uploadProgressReporter) Close() {
 
 func newUploadEngine(api uploader.Client, progress uploader.Progress, threads int) *uploader.Uploader {
 	threads = normalizeUploadConcurrency(threads)
+	if threads == UploadConcurrencyAuto {
+		threads = DefaultAutoConcurrencyInitial
+	}
 	return uploader.NewUploader(api).
 		WithPartSize(uploadPartSize).
 		WithThreads(threads).
@@ -197,43 +205,120 @@ func newUploadEngine(api uploader.Client, progress uploader.Progress, threads in
 func (c *Client) UploadVideo(ctx context.Context, request UploadRequest, onProgress func(model.Progress)) (int, error) {
 	var messageID int
 	err := c.withUploadedVideo(ctx, request, onProgress, func(file *uploadedVideo) error {
-		if file.request.BeforeSend != nil {
-			if err := file.request.BeforeSend(); err != nil {
-				return err
-			}
-		}
-		// Cancellation can race with a durable BeforeSend callback. Re-check at
-		// the exact submission boundary so a completed local fsync never causes
-		// a deliberately cancelled job to enter messages.sendMedia.
-		if err := file.ctx.Err(); err != nil {
-			return err
-		}
-		submit := func() (tg.UpdatesClass, error) {
-			return message.NewSender(file.api).
-				WithUploader(file.engine).
-				To(file.peer()).
-				RandomID(file.request.RandomID).
-				Media(file.ctx, file.media)
-		}
-		updatesResult, err := submitUploaded(c, file, submit)
-		if err != nil {
-			var submitted *submitError
-			if !errors.As(err, &submitted) {
-				return err
-			}
-			return fmt.Errorf("%w：提交频道消息失败：%w", ErrSendOutcomeUnknown, submitted.err)
-		}
-		id, err := unpack.MessageID(updatesResult, nil)
-		if err != nil {
-			return fmt.Errorf("%w：消息已发送但无法读取消息 ID：%w", ErrSendOutcomeUnknown, err)
-		}
-		messageID = id
-		return nil
+		var err error
+		messageID, err = c.commitUploadedVideo(file)
+		return err
 	})
 	if err != nil {
 		return 0, err
 	}
 	return messageID, nil
+}
+
+// PreuploadVideo validates the target channel and transfers all file parts to
+// Telegram without calling BeforeSend or messages.sendMedia. The returned
+// PreparedUpload can later be submitted in queue order with CommitPreparedVideo.
+func (c *Client) PreuploadVideo(ctx context.Context, request UploadRequest, onProgress func(model.Progress)) (*PreparedUpload, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if request.RandomID == 0 {
+		return nil, errors.New("random_id 不能为空")
+	}
+	requestCtx, release, err := c.beginRequest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	uploadAPI, err := c.connectedUploadAPI()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := c.validateChannelCached(requestCtx, request.Channel); err != nil {
+		return nil, err
+	}
+	return c.transferVideoParts(requestCtx, uploadAPI, request, onProgress)
+}
+
+// CommitPreparedVideo submits a previously pre-uploaded video as a channel
+// message after running BeforeSend and waiting for the channel send slot.
+func (c *Client) CommitPreparedVideo(ctx context.Context, prepared *PreparedUpload, request UploadRequest) (int, error) {
+	if prepared == nil || prepared.inputFile == nil {
+		return 0, fmt.Errorf("%w：预上传结果无效", ErrUploadData)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if request.RandomID == 0 {
+		return 0, errors.New("random_id 不能为空")
+	}
+	requestCtx, release, err := c.beginRequest(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	api, err := c.connectedAPI()
+	if err != nil {
+		return 0, err
+	}
+	validatedChannel, err := c.validateChannelCached(requestCtx, request.Channel)
+	if err != nil {
+		return 0, err
+	}
+	request.Channel = validatedChannel
+	request = prepareUploadRequest(request)
+	if request.OnCheckpoint == nil {
+		request.OnCheckpoint = prepared.onCheckpoint
+	}
+	var repair func() error
+	if prepared.repair != nil && prepared.resumedParts > 0 {
+		repair = func() error {
+			return prepared.repair(requestCtx, prepared.path, request.File, request.OnRepair)
+		}
+	}
+	video := buildUploadedVideoMedia(prepared.inputFile, request)
+	return c.commitUploadedVideo(&uploadedVideo{
+		ctx:     requestCtx,
+		api:     api,
+		engine:  newUploadEngine(api, nil, c.currentUploadConcurrency()),
+		request: request,
+		media:   video,
+		repair:  repair,
+	})
+}
+
+func (c *Client) commitUploadedVideo(file *uploadedVideo) (int, error) {
+	if file.request.BeforeSend != nil {
+		if err := file.request.BeforeSend(); err != nil {
+			return 0, err
+		}
+	}
+	// Cancellation can race with a durable BeforeSend callback. Re-check at
+	// the exact submission boundary so a completed local fsync never causes
+	// a deliberately cancelled job to enter messages.sendMedia.
+	if err := file.ctx.Err(); err != nil {
+		return 0, err
+	}
+	submit := func() (tg.UpdatesClass, error) {
+		return message.NewSender(file.api).
+			WithUploader(file.engine).
+			To(file.peer()).
+			RandomID(file.request.RandomID).
+			Media(file.ctx, file.media)
+	}
+	updatesResult, err := submitUploaded(c, file, true, submit)
+	if err != nil {
+		var submitted *submitError
+		if !errors.As(err, &submitted) {
+			return 0, err
+		}
+		return 0, fmt.Errorf("%w：提交频道消息失败：%w", ErrSendOutcomeUnknown, submitted.err)
+	}
+	id, err := unpack.MessageID(updatesResult, nil)
+	if err != nil {
+		return 0, fmt.Errorf("%w：消息已发送但无法读取消息 ID：%w", ErrSendOutcomeUnknown, err)
+	}
+	return id, nil
 }
 
 // StageVideo uploads a video and attaches it to the channel with
@@ -249,7 +334,9 @@ func (c *Client) StageVideo(ctx context.Context, request UploadRequest, onProgre
 				To(file.peer()).
 				UploadMedia(file.ctx, file.media)
 		}
-		result, err := submitUploaded(c, file, submit)
+		// messages.uploadMedia never posts a channel message; do not serialize
+		// it behind the 1-second channel send-slot throttle.
+		result, err := submitUploaded(c, file, false, submit)
 		if err != nil {
 			var submitted *submitError
 			if !errors.As(err, &submitted) {
@@ -322,15 +409,18 @@ func (v *uploadedVideo) peer() tg.InputPeerClass {
 	return &tg.InputPeerChannel{ChannelID: v.request.Channel.ID, AccessHash: v.request.Channel.AccessHash}
 }
 
-// submit runs the final request. When Telegram answers that parts of an
-// earlier session are missing (which means nothing was created), it sends
-// them again under the same file ID and tries once more. An error that
-// remains after that and is not about missing parts comes from the request
-// itself; the caller decides what it means.
-func submitUploaded[T any](c *Client, v *uploadedVideo, request func() (T, error)) (T, error) {
+// submit runs the final request. When throttleSend is true, it waits for the
+// channel send slot (1s pacing for messages.sendMedia / sendMultiMedia). When
+// Telegram answers that parts of an earlier session are missing (which means
+// nothing was created), it sends them again under the same file ID and tries
+// once more. An error that remains after that and is not about missing parts
+// comes from the request itself; the caller decides what it means.
+func submitUploaded[T any](c *Client, v *uploadedVideo, throttleSend bool, request func() (T, error)) (T, error) {
 	var zero T
-	if err := c.reserveSendSlot(v.ctx); err != nil {
-		return zero, err
+	if throttleSend {
+		if err := c.reserveSendSlot(v.ctx); err != nil {
+			return zero, err
+		}
 	}
 	result, err := request()
 	if isMissingPartsError(err) && v.repair != nil {
@@ -341,8 +431,10 @@ func submitUploaded[T any](c *Client, v *uploadedVideo, request func() (T, error
 			}
 			return zero, fmt.Errorf("%w：补传被 Telegram 清理的分片失败：%w", ErrUploadData, repairErr)
 		}
-		if err := c.reserveSendSlot(v.ctx); err != nil {
-			return zero, err
+		if throttleSend {
+			if err := c.reserveSendSlot(v.ctx); err != nil {
+				return zero, err
+			}
 		}
 		result, err = request()
 	}
@@ -355,6 +447,9 @@ func submitUploaded[T any](c *Client, v *uploadedVideo, request func() (T, error
 		return zero, fmt.Errorf("%w：Telegram 已清理之前上传的分片，需要重新上传：%w", ErrUploadData, err)
 	}
 	if err != nil {
+		if isChannelInvalidationError(err) {
+			c.invalidateChannelCache(v.request.Channel.ID)
+		}
 		return zero, &submitError{err: err}
 	}
 	return result, nil
@@ -374,10 +469,6 @@ func (c *Client) withUploadedVideo(ctx context.Context, request UploadRequest, o
 		return err
 	}
 	defer release()
-	// Snapshot the profile at the request boundary. A setting change while this
-	// video is validating or uploading must apply to the next video, matching
-	// the UI contract.
-	uploadConcurrency := c.currentUploadConcurrency()
 	api, err := c.connectedAPI()
 	if err != nil {
 		return err
@@ -386,88 +477,136 @@ func (c *Client) withUploadedVideo(ctx context.Context, request UploadRequest, o
 	if err != nil {
 		return err
 	}
-	validatedChannel, err := c.validateChannel(requestCtx, request.Channel)
+	validatedChannel, err := c.validateChannelCached(requestCtx, request.Channel)
 	if err != nil {
 		return err
 	}
 	request.Channel = validatedChannel
-	var info os.FileInfo
-	if request.File != nil {
-		info, err = request.File.Stat()
-	} else {
-		info, err = os.Stat(request.Path)
-	}
+	request = prepareUploadRequest(request)
+
+	prepared, err := c.transferVideoParts(requestCtx, uploadAPI, request, onProgress)
 	if err != nil {
-		return fmt.Errorf("读取视频文件失败：%w", err)
+		return err
+	}
+
+	var repair func() error
+	if prepared.repair != nil && prepared.resumedParts > 0 {
+		repair = func() error {
+			return prepared.repair(requestCtx, prepared.path, request.File, request.OnRepair)
+		}
+	}
+	video := buildUploadedVideoMedia(prepared.inputFile, request)
+	return finish(&uploadedVideo{
+		ctx:     requestCtx,
+		api:     api,
+		engine:  newUploadEngine(uploadAPI, nil, c.currentUploadConcurrency()),
+		request: request,
+		media:   video,
+		repair:  repair,
+	})
+}
+
+func (c *Client) transferVideoParts(requestCtx context.Context, uploadAPI *tg.Client, request UploadRequest, onProgress func(model.Progress)) (*PreparedUpload, error) {
+	file := request.File
+	if file == nil {
+		opened, err := os.Open(filepath.Clean(request.Path))
+		if err != nil {
+			return nil, fmt.Errorf("打开视频文件失败：%w", err)
+		}
+		defer opened.Close()
+		file = opened
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("读取视频文件失败：%w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("视频路径不是普通文件")
+		return nil, errors.New("视频路径不是普通文件")
+	}
+	if info.Size() <= 0 {
+		return nil, fmt.Errorf("%w：视频文件为空", ErrUploadData)
 	}
 	c.mu.RLock()
 	maxUploadBytes := c.identity.MaxUploadBytes
 	c.mu.RUnlock()
 	if maxUploadBytes > 0 && info.Size() > maxUploadBytes {
-		return fmt.Errorf("视频大小 %d 字节超过当前 Bot 上传上限 %d 字节", info.Size(), maxUploadBytes)
+		return nil, fmt.Errorf("视频大小 %d 字节超过当前 Bot 上传上限 %d 字节", info.Size(), maxUploadBytes)
 	}
 	request = prepareUploadRequest(request)
-
-	select {
-	case c.uploadSem <- struct{}{}:
-		defer func() { <-c.uploadSem }()
-	case <-requestCtx.Done():
-		return requestCtx.Err()
-	}
+	isSmall := info.Size() <= bigFileThreshold
 
 	progress := newUploadProgressReporter(onProgress)
-	uploadEngine := newUploadEngine(uploadAPI, progress, uploadConcurrency)
-	var inputFile tg.InputFileClass
-	// Set when this attempt continued an earlier one: how to send the earlier
-	// parts again should Telegram turn out to have dropped them.
-	var repair func() error
-	if request.File != nil && info.Size() > bigFileThreshold {
-		// Big files go through the resumable path so a pause or a dropped
-		// connection continues where it stopped.
-		resumedParts := 0
-		if request.Resume.usable(info.Size(), uploadPartSize) {
-			resumedParts = request.Resume.Parts
-			progress.startAt(request.Resume.ResumedBytes())
-		}
-		big := &resumableUpload{
-			api:        uploadAPI,
-			file:       request.File,
-			name:       info.Name(),
-			size:       info.Size(),
-			partSize:   uploadPartSize,
-			threads:    uploadConcurrency,
-			limiter:    c.cfg.RateLimiter,
-			progress:   progress.Chunk,
-			checkpoint: request.OnCheckpoint,
-		}
-		var fileID int64
-		inputFile, fileID, err = big.run(requestCtx, request.Resume)
-		if resumedParts > 0 {
-			repair = func() error { return big.repair(requestCtx, fileID, resumedParts, request.OnRepair) }
-		}
-	} else {
-		inputFile, err = c.uploadFileData(requestCtx, uploadEngine, request, info)
+	resumedParts := 0
+	var resume ResumeToken
+	if !isSmall && request.Resume.usable(info.Size(), uploadPartSize) {
+		resume = request.Resume
+		resumedParts = request.Resume.Parts
+		progress.startAt(request.Resume.ResumedBytes())
 	}
+	var checkpoint func(ResumeToken)
+	if !isSmall {
+		checkpoint = request.OnCheckpoint
+	}
+	up := &resumableUpload{
+		api:        uploadAPI,
+		file:       file,
+		name:       request.Name,
+		size:       info.Size(),
+		partSize:   uploadPartSize,
+		threads:    c.concurrency.MaxWorkers(),
+		small:      isSmall,
+		slots:      c.concurrency,
+		limiter:    c.cfg.RateLimiter,
+		progress:   progress.Chunk,
+		checkpoint: checkpoint,
+	}
+	inputFile, fileID, err := up.run(requestCtx, resume)
 	progress.Close()
 	if err != nil {
-		return fmt.Errorf("%w：上传视频数据失败：%w", ErrUploadData, err)
+		return nil, fmt.Errorf("%w：上传视频数据失败：%w", ErrUploadData, err)
 	}
 	if err := requestCtx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 
-	video := buildUploadedVideoMedia(inputFile, request)
-	return finish(&uploadedVideo{
-		ctx:     requestCtx,
-		api:     api,
-		engine:  uploadEngine,
-		request: request,
-		media:   video,
-		repair:  repair,
-	})
+	prepared := &PreparedUpload{
+		inputFile:    inputFile,
+		fileID:       fileID,
+		size:         info.Size(),
+		name:         request.Name,
+		path:         request.Path,
+		resumedParts: resumedParts,
+		onCheckpoint: checkpoint,
+	}
+	if resumedParts > 0 {
+		slots := c.concurrency
+		limiter := c.cfg.RateLimiter
+		fileSize := info.Size()
+		fileName := request.Name
+		prepared.repair = func(ctx context.Context, filePath string, openFile *os.File, onRepair func(int64, int64)) error {
+			readerFile := openFile
+			if readerFile == nil {
+				opened, openErr := os.Open(filepath.Clean(filePath))
+				if openErr != nil {
+					return fmt.Errorf("打开视频文件失败：%w", openErr)
+				}
+				defer opened.Close()
+				readerFile = opened
+			}
+			repairUpload := &resumableUpload{
+				api:      uploadAPI,
+				file:     readerFile,
+				name:     fileName,
+				size:     fileSize,
+				partSize: uploadPartSize,
+				threads:  slots.MaxWorkers(),
+				slots:    slots,
+				limiter:  limiter,
+			}
+			return repairUpload.repair(ctx, fileID, resumedParts, onRepair)
+		}
+	}
+	return prepared, nil
 }
 
 func buildUploadedVideoMedia(inputFile tg.InputFileClass, request UploadRequest) *message.VideoDocumentBuilder {
@@ -486,29 +625,6 @@ func buildUploadedVideoMedia(inputFile tg.InputFileClass, request UploadRequest)
 		video.SupportsStreaming()
 	}
 	return video
-}
-
-// uploadFileData transfers the file parts. With a rate limiter configured the
-// file is read through a pacing reader; otherwise gotd reads it directly.
-func (c *Client) uploadFileData(ctx context.Context, engine *uploader.Uploader, request UploadRequest, info os.FileInfo) (tg.InputFileClass, error) {
-	limiter := c.cfg.RateLimiter
-	if limiter == nil {
-		if request.File != nil {
-			return engine.FromFile(ctx, request.File)
-		}
-		return engine.FromPath(ctx, request.Path)
-	}
-	file := request.File
-	if file == nil {
-		opened, err := os.Open(filepath.Clean(request.Path))
-		if err != nil {
-			return nil, fmt.Errorf("打开视频文件失败：%w", err)
-		}
-		defer opened.Close()
-		file = opened
-	}
-	reader := &throttledReader{ctx: ctx, reader: file, limiter: limiter}
-	return engine.Upload(ctx, uploader.NewUpload(info.Name(), reader, info.Size()))
 }
 
 // prepareUploadRequest fills only the Telegram document filename. Caption is

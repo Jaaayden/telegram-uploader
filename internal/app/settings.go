@@ -121,7 +121,8 @@ func normalizeSettings(settings Settings) Settings {
 		settings.UploadLimitKBps = MaxUploadLimitKBps
 	}
 	switch settings.UploadConcurrency {
-	case tgtransport.UploadConcurrencyCompatibility,
+	case tgtransport.UploadConcurrencyAuto,
+		tgtransport.UploadConcurrencyCompatibility,
 		tgtransport.UploadConcurrencyBalanced,
 		tgtransport.UploadConcurrencyFast:
 		return settings

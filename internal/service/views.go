@@ -8,6 +8,7 @@ import (
 
 	"github.com/Jaaayden/telegram-uploader/internal/buildinfo"
 	"github.com/Jaaayden/telegram-uploader/internal/model"
+	tgtransport "github.com/Jaaayden/telegram-uploader/internal/telegram"
 )
 
 // JobView is one queue row as the front end sees it. It is a comparable value
@@ -198,18 +199,19 @@ type AppView struct {
 }
 
 type SettingsView struct {
-	APIID            int    `json:"apiId"`
-	HasAPIHash       bool   `json:"hasApiHash"`
-	HasBotToken      bool   `json:"hasBotToken"`
-	HasProxyPassword bool   `json:"hasProxyPassword"`
-	ProxyEnabled     bool   `json:"proxyEnabled"`
-	ProxyAddress     string `json:"proxyAddress"`
-	ProxyUsername    string `json:"proxyUsername"`
-	Concurrency      int    `json:"concurrency"`
-	LimitKBps        int    `json:"limitKBps"`
-	AutoUpdateCheck  bool   `json:"autoUpdateCheck"`
-	PersistLogs      bool   `json:"persistLogs"`
-	LastFolder       string `json:"lastFolder"`
+	APIID                int    `json:"apiId"`
+	HasAPIHash           bool   `json:"hasApiHash"`
+	HasBotToken          bool   `json:"hasBotToken"`
+	HasProxyPassword     bool   `json:"hasProxyPassword"`
+	ProxyEnabled         bool   `json:"proxyEnabled"`
+	ProxyAddress         string `json:"proxyAddress"`
+	ProxyUsername        string `json:"proxyUsername"`
+	Concurrency          int    `json:"concurrency"`
+	EffectiveConcurrency int    `json:"effectiveConcurrency"`
+	LimitKBps            int    `json:"limitKBps"`
+	AutoUpdateCheck      bool   `json:"autoUpdateCheck"`
+	PersistLogs          bool   `json:"persistLogs"`
+	LastFolder           string `json:"lastFolder"`
 	// Problem explains why stored settings or credentials could not be read.
 	Problem string `json:"problem,omitempty"`
 }
@@ -233,15 +235,16 @@ type ChannelView struct {
 }
 
 type QueueView struct {
-	Running        bool    `json:"running"`
-	Paused         bool    `json:"paused"`
-	PauseRequested bool    `json:"pauseRequested"`
-	ActiveID       string  `json:"activeId,omitempty"`
-	DoneBytes      int64   `json:"doneBytes"`
-	TotalBytes     int64   `json:"totalBytes"`
-	Speed          float64 `json:"speed"`
-	ETASeconds     int64   `json:"etaSeconds"`
-	LastError      string  `json:"lastError,omitempty"`
+	Running        bool     `json:"running"`
+	Paused         bool     `json:"paused"`
+	PauseRequested bool     `json:"pauseRequested"`
+	ActiveID       string   `json:"activeId,omitempty"`
+	ActiveIDs      []string `json:"activeIds,omitempty"`
+	DoneBytes      int64    `json:"doneBytes"`
+	TotalBytes     int64    `json:"totalBytes"`
+	Speed          float64  `json:"speed"`
+	ETASeconds     int64    `json:"etaSeconds"`
+	LastError      string   `json:"lastError,omitempty"`
 }
 
 type ScheduleView struct {
@@ -265,6 +268,12 @@ func (s *Service) State() StateView {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	effectiveConcurrency := s.settings.UploadConcurrency
+	if s.client != nil {
+		effectiveConcurrency = s.client.EffectiveUploadConcurrency()
+	} else if effectiveConcurrency == tgtransport.UploadConcurrencyAuto {
+		effectiveConcurrency = tgtransport.DefaultAutoConcurrencyInitial
+	}
 	view := StateView{
 		App: AppView{
 			Name:          buildinfo.Name,
@@ -275,18 +284,19 @@ func (s *Service) State() StateView {
 			LogsDir:       filepath.Join(s.paths.Root, "logs"),
 		},
 		Settings: SettingsView{
-			APIID:            s.settings.APIID,
-			HasAPIHash:       s.cached.apiHash != "",
-			HasBotToken:      s.cached.botToken != "",
-			HasProxyPassword: s.cached.proxyPassword != "",
-			ProxyEnabled:     s.settings.ProxyEnabled,
-			ProxyAddress:     s.settings.ProxyAddress,
-			ProxyUsername:    s.settings.ProxyUsername,
-			Concurrency:      s.settings.UploadConcurrency,
-			LimitKBps:        s.settings.UploadLimitKBps,
-			AutoUpdateCheck:  !s.settings.DisableUpdateCheck,
-			PersistLogs:      !s.settings.DisableLogPersistence,
-			LastFolder:       s.settings.LastFolder,
+			APIID:                s.settings.APIID,
+			HasAPIHash:           s.cached.apiHash != "",
+			HasBotToken:          s.cached.botToken != "",
+			HasProxyPassword:     s.cached.proxyPassword != "",
+			ProxyEnabled:         s.settings.ProxyEnabled,
+			ProxyAddress:         s.settings.ProxyAddress,
+			ProxyUsername:        s.settings.ProxyUsername,
+			Concurrency:          s.settings.UploadConcurrency,
+			EffectiveConcurrency: effectiveConcurrency,
+			LimitKBps:            s.settings.UploadLimitKBps,
+			AutoUpdateCheck:      !s.settings.DisableUpdateCheck,
+			PersistLogs:          !s.settings.DisableLogPersistence,
+			LastFolder:           s.settings.LastFolder,
 		},
 		Connection: s.connectionViewLocked(),
 		Channel:    ChannelView{ID: s.snapshot.Channel.ID, Title: channelTitle(s.snapshot.Channel)},
@@ -295,6 +305,7 @@ func (s *Service) State() StateView {
 			Paused:         s.snapshot.Paused,
 			PauseRequested: s.snapshot.PauseRequested,
 			ActiveID:       s.snapshot.ActiveID,
+			ActiveIDs:      s.snapshot.ActiveIDs,
 			DoneBytes:      s.snapshot.DoneBytes,
 			TotalBytes:     s.snapshot.TotalBytes,
 			Speed:          s.snapshot.BytesPerSecond,

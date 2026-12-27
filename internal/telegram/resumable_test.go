@@ -25,6 +25,31 @@ type partStore struct {
 	refuse   int   // answer "not saved" this many times first
 }
 
+func (s *partStore) UploadSaveFilePart(_ context.Context, request *tg.UploadSaveFilePartRequest) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if s.failAt != 0 && s.calls == s.failAt {
+		return false, s.failWith
+	}
+	if s.refuse > 0 {
+		s.refuse--
+		return false, nil
+	}
+	if s.parts == nil {
+		s.parts = map[int64]map[int][]byte{}
+		s.total = map[int64]int{}
+	}
+	if s.parts[request.FileID] == nil {
+		s.parts[request.FileID] = map[int][]byte{}
+	}
+	s.parts[request.FileID][request.FilePart] = append([]byte(nil), request.Bytes...)
+	if request.FilePart+1 > s.total[request.FileID] {
+		s.total[request.FileID] = request.FilePart + 1
+	}
+	return true, nil
+}
+
 func (s *partStore) UploadSaveBigFilePart(_ context.Context, request *tg.UploadSaveBigFilePartRequest) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

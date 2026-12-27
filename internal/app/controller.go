@@ -34,10 +34,12 @@ type Snapshot struct {
 	// can explain why the active file is still moving.
 	PauseRequested bool
 	ActiveID       string
+	ActiveIDs      []string
 	// ActiveAttempt identifies the current upload attempt for ActiveID. It is
 	// part of structural snapshots so consumers can discard progress callbacks
 	// that belong to a previous retry of the same job.
-	ActiveAttempt uint64
+	ActiveAttempt  uint64
+	ActiveAttempts map[string]uint64
 	// PendingRemovalIDs contains active jobs for which the user requested a
 	// removal. The IDs are intentionally not persisted: they describe an
 	// in-flight cancellation and are rebuilt only for the lifetime of the
@@ -84,6 +86,13 @@ const (
 	ResetAllRecoverable
 )
 
+type activeJobState struct {
+	attempt   uint64
+	cancel    context.CancelFunc
+	interrupt bool
+	retryWait bool
+}
+
 type Controller struct {
 	mu        sync.RWMutex
 	persistMu sync.Mutex
@@ -119,6 +128,9 @@ type Controller struct {
 	// attempt refuse to submit its message even if the upload finishes in the
 	// instant before the cancellation lands.
 	interruptAttempt   uint64
+	activeJobs         map[string]*activeJobState
+	cancelledJobs      map[string]struct{}
+	lookaheadCancel    context.CancelFunc
 	allCancel          context.CancelFunc
 	runDone            chan struct{}
 	cancelJobID        string
@@ -159,7 +171,9 @@ func NewController(store QueueStore, fileMover *mover.Mover) *Controller {
 		store:             store,
 		mover:             fileMover,
 		updates:           make(chan Snapshot, 1),
-		progressUpdates:   make(chan ProgressUpdate, 1),
+		progressUpdates:   make(chan ProgressUpdate, 8),
+		activeJobs:        make(map[string]*activeJobState),
+		cancelledJobs:     make(map[string]struct{}),
 		pendingRemoval:    make(map[string]struct{}),
 		uploadRetryDelays: append([]time.Duration(nil), defaultUploadRetryDelays...),
 		uploadRetryWait:   waitForUploadRetry,
@@ -244,7 +258,7 @@ func (c *Controller) Load() error {
 	}
 	defer c.opMu.Unlock()
 	c.mu.RLock()
-	running := c.running || c.activeID != "" || len(c.activeBatch) > 0 || len(c.pendingRemoval) > 0
+	running := c.running || c.activeID != "" || len(c.activeBatch) > 0 || len(c.activeJobs) > 0 || len(c.pendingRemoval) > 0
 	c.mu.RUnlock()
 	if running {
 		return errors.New("上传或活动任务清理进行中，不能重新载入队列")
@@ -380,29 +394,109 @@ func (c *Controller) notifyLocked() {
 	}
 }
 
-// notifyProgressLocked publishes only the newest upload progress. This runs
-// while c.mu is held and intentionally never blocks an upload callback. A
-// full progress history is unnecessary: the UI and other observers can safely
-// render the latest monotonic byte counter.
+// notifyProgressLocked publishes only the newest upload progress per job ID.
+// This runs while c.mu is held and intentionally never blocks an upload
+// callback, while letting concurrent album staging rows keep independent
+// latest counters.
 func (c *Controller) notifyProgressLocked(update ProgressUpdate) {
 	if c.progressUpdates == nil {
 		// Controllers constructed as zero values are used by a few focused tests;
 		// retain their old in-memory behavior without panicking.
 		return
 	}
-	select {
-	case c.progressUpdates <- update:
+	capacity := cap(c.progressUpdates)
+	if capacity <= 0 {
 		return
-	default:
 	}
-	select {
-	case <-c.progressUpdates:
-	default:
+	pending := make([]ProgressUpdate, 0, capacity)
+drain:
+	for {
+		select {
+		case item := <-c.progressUpdates:
+			if item.JobID == update.JobID {
+				continue
+			}
+			pending = append(pending, item)
+		default:
+			break drain
+		}
 	}
-	select {
-	case c.progressUpdates <- update:
-	default:
+	pending = append(pending, update)
+	if len(pending) > capacity {
+		pending = pending[len(pending)-capacity:]
 	}
+	for _, item := range pending {
+		select {
+		case c.progressUpdates <- item:
+		default:
+		}
+	}
+}
+
+func (c *Controller) isActiveAttemptLocked(jobID string, attemptID uint64) bool {
+	if attemptID == 0 {
+		return true
+	}
+	if c.activeID == jobID && c.activeAttempt == attemptID {
+		return true
+	}
+	if st, ok := c.activeJobs[jobID]; ok && st.attempt == attemptID {
+		return true
+	}
+	return false
+}
+
+func (c *Controller) syncActiveSummaryLocked() {
+	if len(c.activeJobs) == 0 {
+		c.activeID = ""
+		c.activeAttempt = 0
+		c.activeCancel = nil
+		c.activeBatch = nil
+		c.retryWaitActive = false
+		return
+	}
+	batch := make([]string, 0, len(c.activeJobs))
+	var firstID string
+	var firstState *activeJobState
+	retryWait := false
+	for i := range c.jobs {
+		id := c.jobs[i].ID
+		st, ok := c.activeJobs[id]
+		if !ok {
+			continue
+		}
+		batch = append(batch, id)
+		if firstID == "" {
+			firstID = id
+			firstState = st
+		}
+		if st.retryWait {
+			retryWait = true
+		}
+	}
+	if firstID == "" {
+		for id, st := range c.activeJobs {
+			batch = append(batch, id)
+			if firstID == "" {
+				firstID = id
+				firstState = st
+			}
+			if st.retryWait {
+				retryWait = true
+			}
+		}
+	}
+	c.activeBatch = batch
+	c.activeID = firstID
+	c.activeAttempt = firstState.attempt
+	c.activeCancel = firstState.cancel
+	c.retryWaitActive = retryWait
+}
+
+func (c *Controller) setLookaheadCancel(cancel context.CancelFunc) {
+	c.mu.Lock()
+	c.lookaheadCancel = cancel
+	c.mu.Unlock()
 }
 
 func (c *Controller) isActiveLocked(id string) bool {
@@ -412,15 +506,23 @@ func (c *Controller) isActiveLocked(id string) bool {
 	if c.activeID == id {
 		return true
 	}
+	if _, ok := c.activeJobs[id]; ok {
+		return true
+	}
 	return slices.Contains(c.activeBatch, id)
 }
 
 func (c *Controller) activeIDSetLocked() map[string]struct{} {
-	set := make(map[string]struct{}, 1+len(c.activeBatch))
+	set := make(map[string]struct{}, 1+len(c.activeBatch)+len(c.activeJobs))
 	if c.activeID != "" {
 		set[c.activeID] = struct{}{}
 	}
 	for _, id := range c.activeBatch {
+		if id != "" {
+			set[id] = struct{}{}
+		}
+	}
+	for id := range c.activeJobs {
 		if id != "" {
 			set[id] = struct{}{}
 		}
@@ -440,6 +542,28 @@ func (c *Controller) snapshotLocked() Snapshot {
 		ActiveID:       c.activeID,
 		ActiveAttempt:  c.activeAttempt,
 		LastError:      c.lastError,
+	}
+	if len(c.activeJobs) > 0 {
+		attempts := make(map[string]uint64, len(c.activeJobs))
+		ids := make([]string, 0, len(c.activeJobs))
+		for i := range jobs {
+			id := jobs[i].ID
+			if st, ok := c.activeJobs[id]; ok {
+				ids = append(ids, id)
+				attempts[id] = st.attempt
+			}
+		}
+		if len(ids) > 0 {
+			snapshot.ActiveIDs = ids
+			snapshot.ActiveAttempts = attempts
+		}
+	} else if len(c.activeBatch) > 0 {
+		snapshot.ActiveIDs = append([]string(nil), c.activeBatch...)
+	} else if c.activeID != "" {
+		snapshot.ActiveIDs = []string{c.activeID}
+		if c.activeAttempt != 0 {
+			snapshot.ActiveAttempts = map[string]uint64{c.activeID: c.activeAttempt}
+		}
 	}
 	if len(c.pendingRemoval) > 0 {
 		snapshot.PendingRemovalIDs = make([]string, 0, len(c.pendingRemoval))

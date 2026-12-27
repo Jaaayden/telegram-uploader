@@ -2,8 +2,10 @@ package telegram
 
 import (
 	"context"
+	"crypto/md5" // #nosec G501 -- required by Telegram inputFile protocol for <=10 MiB uploads
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -19,11 +21,14 @@ import (
 const (
 	// UploadPartSize is the size of every part but the last.
 	UploadPartSize = uploadPartSize
-	// bigFileThreshold is where Telegram switches to upload.saveBigFilePart.
-	// Only those uploads can be resumed; smaller files finish in seconds.
+	// BigFileThreshold is where Telegram switches from upload.saveFilePart to
+	// upload.saveBigFilePart (10 MiB). Only big files can be resumed.
+	BigFileThreshold = bigFileThreshold
+	// bigFileThreshold is the unexported alias kept for package-internal use.
 	bigFileThreshold = 10 << 20
 	// maxPartFalseRetries caps consecutive false acknowledgements from
-	// upload.saveBigFilePart so a persistently rejected part cannot loop forever.
+	// upload.saveFilePart / upload.saveBigFilePart so a persistently rejected
+	// part cannot loop forever.
 	maxPartFalseRetries = 5
 )
 
@@ -62,27 +67,53 @@ func (t ResumeToken) usable(size int64, partSize int) bool {
 		int64(t.Parts)*int64(partSize) < size+int64(partSize)
 }
 
-// bigPartSaver is the one RPC the resumable uploader needs.
-type bigPartSaver interface {
+// partSaver covers the two Telegram part-upload RPCs.
+type partSaver interface {
+	UploadSaveFilePart(ctx context.Context, request *tg.UploadSaveFilePartRequest) (bool, error)
 	UploadSaveBigFilePart(ctx context.Context, request *tg.UploadSaveBigFilePartRequest) (bool, error)
 }
 
-// resumableUpload transfers a big file part by part with a caller-supplied
-// file ID, which is what makes continuing later possible: gotd's uploader
-// always picks a fresh ID and starts at part zero.
+// resumableUpload transfers a file part by part in parallel using a
+// caller-supplied file ID. Files > 10 MiB use upload.saveBigFilePart and
+// support resuming; files <= 10 MiB use upload.saveFilePart with an MD5
+// checksum so they bypass gotd's single-threaded small-file loop.
 type resumableUpload struct {
-	api      bigPartSaver
+	api      partSaver
 	file     io.ReaderAt
 	name     string
 	size     int64
 	partSize int
 	threads  int
+	small    bool
+	slots    *concurrencyController
 	limiter  *RateLimiter
 	// progress receives the confirmed byte count (it may arrive out of order).
 	progress func(ctx context.Context, state uploader.ProgressState) error
-	// checkpoint receives every advance of the gap-free prefix.
+	// checkpoint receives every advance of the gap-free prefix (big files only).
 	checkpoint func(ResumeToken)
 	now        func() time.Time
+}
+
+func computeFileMD5(ctx context.Context, r io.ReaderAt, size int64) (string, error) {
+	hasher := md5.New() // #nosec G401 -- required by Telegram inputFile protocol
+	reader := io.NewSectionReader(r, 0, size)
+	buf := make([]byte, 32<<10)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n, err := reader.Read(buf)
+		if n > 0 {
+			_, _ = hasher.Write(buf[:n])
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 func newFileID() (int64, error) {
@@ -104,10 +135,42 @@ func (u *resumableUpload) totalParts() int {
 // run uploads every part that token does not already cover and returns the
 // input file for messages.sendMedia together with the file ID it used.
 func (u *resumableUpload) run(ctx context.Context, token ResumeToken) (tg.InputFileClass, int64, error) {
+	if u.size <= 0 {
+		return nil, 0, errors.New("视频文件为空")
+	}
 	if u.now == nil {
 		u.now = time.Now
 	}
 	totalParts := u.totalParts()
+	if u.small {
+		md5Hex, err := computeFileMD5(ctx, u.file, u.size)
+		if err != nil {
+			return nil, 0, fmt.Errorf("计算文件校验和失败：%w", err)
+		}
+		fileID, err := newFileID()
+		if err != nil {
+			return nil, 0, fmt.Errorf("生成文件标识失败：%w", err)
+		}
+		var (
+			mu        sync.Mutex
+			confirmed int64
+		)
+		err = u.transfer(ctx, fileID, 0, totalParts, func(ctx context.Context, _, length int) error {
+			mu.Lock()
+			confirmed += int64(length)
+			uploaded := confirmed
+			mu.Unlock()
+			if u.progress != nil {
+				return u.progress(ctx, uploader.ProgressState{Uploaded: uploaded, Total: u.size})
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, fileID, err
+		}
+		return &tg.InputFile{ID: fileID, Parts: totalParts, Name: u.name, MD5Checksum: md5Hex}, fileID, nil
+	}
+
 	fileID, firstPart := token.FileID, token.Parts
 	if !token.usable(u.size, u.partSize) {
 		id, err := newFileID()
@@ -186,9 +249,13 @@ func (u *resumableUpload) repair(ctx context.Context, fileID int64, parts int, r
 	})
 }
 
-// transfer uploads parts [from, to) with the configured concurrency and rate
-// limit. confirmed runs on a worker after each part is stored.
+// transfer uploads parts [from, to) with the configured concurrency (or shared
+// adaptive slot pool) and rate limit. confirmed runs on a worker after each
+// part is stored and its slot/buffer are released.
 func (u *resumableUpload) transfer(ctx context.Context, fileID int64, from, to int, confirmed func(ctx context.Context, part, length int) error) error {
+	if to <= from {
+		return ctx.Err()
+	}
 	totalParts := u.totalParts()
 	partBytes := func(part int) int64 {
 		if part == totalParts-1 {
@@ -210,24 +277,49 @@ func (u *resumableUpload) transfer(ctx context.Context, fileID int64, from, to i
 			cancel()
 		})
 	}
-	// Buffers are reused per worker: memory stays at threads × part size.
-	for worker := 0; worker < max(u.threads, 1); worker++ {
+	maxWorkers := max(u.threads, 1)
+	if u.slots != nil {
+		maxWorkers = max(u.slots.MaxWorkers(), 1)
+	}
+	workers := min(to-from, maxWorkers)
+	// Slots are acquired before borrowing buffers so peak memory stays bounded
+	// by effective concurrency × part size, not spawned worker count.
+	for worker := 0; worker < workers; worker++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			buffer := make([]byte, u.partSize)
 			for part := range parts {
 				length := int(partBytes(part))
-				if _, err := u.file.ReadAt(buffer[:length], int64(part)*int64(u.partSize)); err != nil && !(errors.Is(err, io.EOF) && part == totalParts-1) {
-					fail(fmt.Errorf("读取视频文件失败：%w", err))
-					return
-				}
 				if err := u.pace(ctx, length); err != nil {
 					fail(err)
 					return
 				}
-				if err := u.savePart(ctx, fileID, part, totalParts, buffer[:length]); err != nil {
-					fail(err)
+				var release func()
+				if u.slots != nil {
+					var err error
+					release, err = u.slots.Acquire(ctx)
+					if err != nil {
+						fail(err)
+						return
+					}
+				}
+				buffer, putBuf := borrowPartBuffer(u.partSize)
+				_, readErr := u.file.ReadAt(buffer[:length], int64(part)*int64(u.partSize))
+				if readErr != nil && !(errors.Is(readErr, io.EOF) && part == totalParts-1) {
+					putBuf()
+					if release != nil {
+						release()
+					}
+					fail(fmt.Errorf("读取视频文件失败：%w", readErr))
+					return
+				}
+				saveErr := u.savePart(ctx, fileID, part, totalParts, buffer[:length])
+				putBuf()
+				if release != nil {
+					release()
+				}
+				if saveErr != nil {
+					fail(saveErr)
 					return
 				}
 				if err := confirmed(ctx, part, length); err != nil {
@@ -272,24 +364,50 @@ func (u *resumableUpload) savePart(ctx context.Context, fileID int64, part, tota
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		saved, err := u.api.UploadSaveBigFilePart(ctx, &tg.UploadSaveBigFilePartRequest{
-			FileID:         fileID,
-			FilePart:       part,
-			FileTotalParts: totalParts,
-			Bytes:          data,
-		})
+		start := time.Now()
+		var (
+			saved bool
+			err   error
+		)
+		if u.small {
+			saved, err = u.api.UploadSaveFilePart(ctx, &tg.UploadSaveFilePartRequest{
+				FileID:   fileID,
+				FilePart: part,
+				Bytes:    data,
+			})
+		} else {
+			saved, err = u.api.UploadSaveBigFilePart(ctx, &tg.UploadSaveBigFilePartRequest{
+				FileID:         fileID,
+				FilePart:       part,
+				FileTotalParts: totalParts,
+				Bytes:          data,
+			})
+		}
+		rtt := time.Since(start)
 		if flood, floodErr := tgerr.FloodWait(ctx, err); floodErr != nil {
 			if flood {
+				if u.slots != nil {
+					u.slots.RecordBackoff("flood_wait")
+				}
 				continue
+			}
+			if ctx.Err() == nil && u.slots != nil {
+				u.slots.RecordBackoff("part_error")
 			}
 			return fmt.Errorf("上传分片 %d 失败：%w", part, floodErr)
 		}
 		// A false result means the part was not stored; retry a bounded number of times.
 		if saved {
+			if u.slots != nil {
+				u.slots.RecordPart(len(data), rtt)
+			}
 			return nil
 		}
 		rejects++
 		if rejects >= maxPartFalseRetries {
+			if u.slots != nil {
+				u.slots.RecordBackoff("part_error")
+			}
 			return fmt.Errorf("上传分片 %d 失败：Telegram 多次拒绝保存分片", part)
 		}
 	}

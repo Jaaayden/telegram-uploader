@@ -64,7 +64,7 @@ func (c *Client) SendAlbum(ctx context.Context, channel model.Channel, items []A
 	if err != nil {
 		return nil, err
 	}
-	validated, err := c.validateChannel(requestCtx, channel)
+	validated, err := c.validateChannelCached(requestCtx, channel)
 	if err != nil {
 		return nil, err
 	}
@@ -97,6 +97,9 @@ func (c *Client) SendAlbum(ctx context.Context, channel model.Channel, items []A
 		})
 	}
 	if err != nil {
+		if isChannelInvalidationError(err) {
+			c.invalidateChannelCache(validated.ID)
+		}
 		if rpcErr, ok := tgerr.As(err); ok && rpcErr.IsCodeOneOf(400, 403) {
 			return nil, fmt.Errorf("%w：%w", ErrAlbumRejected, err)
 		}

@@ -239,15 +239,20 @@
     }
     return out + '…';
   }
+  function isJobActive(id) {
+    if (!S || !S.queue || !id) return false;
+    if (S.queue.activeId === id) return true;
+    return Array.isArray(S.queue.activeIds) && S.queue.activeIds.includes(id);
+  }
   function isJobMovable(job) {
     if (!job || PINNED_STATES.has(job.state) || job.removing) return false;
-    if (S && S.queue && S.queue.activeId === job.id) return false;
+    if (isJobActive(job.id)) return false;
     if (job.groupId && pinnedGroups.has(job.groupId)) return false;
     return true;
   }
   function isJobCaptionEditable(job) {
     if (!job || !EDITABLE_STATES.has(job.state) || job.removing) return false;
-    if (S && S.queue && S.queue.activeId === job.id) return false;
+    if (isJobActive(job.id)) return false;
     if (job.groupId && pinnedGroups.has(job.groupId)) return false;
     return true;
   }
@@ -349,7 +354,7 @@
         let mlist = groupMembers.get(job.groupId);
         if (!mlist) { mlist = []; groupMembers.set(job.groupId, mlist); }
         mlist.push(job);
-        if (PINNED_STATES.has(job.state) || job.removing || (S && S.queue && S.queue.activeId === job.id)) {
+        if (PINNED_STATES.has(job.state) || job.removing || isJobActive(job.id)) {
           pinnedGroups.add(job.groupId);
         }
       }
@@ -812,8 +817,13 @@
     $('channelHint').textContent = c.status === 'connected'
       ? 'Bot 只需要频道的“发布消息”权限。' : '连接 Telegram 后才能绑定频道。';
 
-    segmented($('concurrency'), [[4, '兼容 · 4 路'], [8, '均衡 · 8 路'], [12, '高速 · 12 路']], s.concurrency,
+    const autoLabel = s.concurrency === 0 && s.effectiveConcurrency > 0
+      ? `自动 · ${s.effectiveConcurrency} 路` : '自动（推荐）';
+    segmented($('concurrency'), [[0, autoLabel], [4, '兼容 4 路'], [8, '均衡 8 路'], [12, '高速 12 路']], s.concurrency,
       (value) => run('setConcurrency', { value }));
+    $('concurrencyHint').textContent = s.concurrency === 0
+      ? `自动模式会在 2–16 路之间按吞吐、延迟和限速实时调节（当前 ${s.effectiveConcurrency || 6} 路）；遇到限流或报错会自动降速。立即生效。`
+      : `当前固定为 ${s.concurrency} 路分片并发，适合特殊代理或弱网兜底。立即生效。`;
     const presets = LIMIT_PRESETS.map((value) => [value, value ? limitLabel(value).replace(' MB/s', ' MB').replace(' KB/s', ' KB') : '不限']);
     segmented($('limitSeg'), presets, s.limitKBps, setLimit);
     if (document.activeElement !== $('limitInput')) $('limitInput').value = s.limitKBps ? +(s.limitKBps / 1024).toFixed(2) : '';
@@ -1122,7 +1132,7 @@
   async function removeSelected() {
     const ids = order.filter((id) => selected.has(id));
     if (!ids.length) return;
-    const active = ids.includes(S.queue.activeId);
+    const active = ids.some((id) => isJobActive(id));
     const ok = await confirmBox({
       title: `从队列删除 ${ids.length} 个条目？`,
       body: '只是从本地队列里移除，不会删除磁盘上的视频，也不会删除频道里已发送的消息。'

@@ -181,7 +181,7 @@ window.addEventListener('error', function (event) {
       <h3>上传</h3>
       <div class="field"><span>并发档位</span>
         <div id="concurrency" class="segmented"></div></div>
-      <p class="hint">网络不稳或代理受限用“兼容”；延迟高而带宽充足可试“高速”。从下一个视频起生效。</p>
+      <p id="concurrencyHint" class="hint"></p>
       <div class="field"><span>限速</span>
         <form id="limitForm" class="limit-row">
           <input id="limitInput" class="input" type="number" min="0" step="0.05" placeholder="不限速" aria-label="限速（MB/s）">

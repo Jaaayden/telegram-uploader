@@ -37,13 +37,14 @@ type transferResult struct {
 	staged    model.StagedMedia
 }
 
-func (c *Controller) uploadJobWithRetry(
+func (c *Controller) uploadJobWithRetryHook(
 	ctx context.Context,
 	job model.Job,
 	channel model.Channel,
 	cancel context.CancelFunc,
+	onBeforeSend func(),
 ) (int, error) {
-	result, err := c.transferJobWithRetry(ctx, job, channel, cancel, false)
+	result, err := c.transferJobWithRetry(ctx, job, channel, cancel, false, onBeforeSend)
 	if err != nil {
 		return 0, err
 	}
@@ -56,7 +57,7 @@ func (c *Controller) stageJobWithRetry(
 	channel model.Channel,
 	cancel context.CancelFunc,
 ) (model.StagedMedia, error) {
-	result, err := c.transferJobWithRetry(ctx, job, channel, cancel, true)
+	result, err := c.transferJobWithRetry(ctx, job, channel, cancel, true, nil)
 	if err != nil {
 		return model.StagedMedia{}, err
 	}
@@ -69,6 +70,7 @@ func (c *Controller) transferJobWithRetry(
 	channel model.Channel,
 	cancel context.CancelFunc,
 	stage bool,
+	onBeforeSend func(),
 ) (transferResult, error) {
 	stalledRetries := 0
 	totalRetries := 0
@@ -230,7 +232,13 @@ func (c *Controller) transferJobWithRetry(
 				}
 			} else {
 				request.BeforeSend = func() error {
-					return c.prepareSendForAttempt(job.ID, attemptID)
+					if err := c.prepareSendForAttempt(job.ID, attemptID); err != nil {
+						return err
+					}
+					if onBeforeSend != nil {
+						onBeforeSend()
+					}
+					return nil
 				}
 				var messageID int
 				messageID, err = gateway.UploadVideo(ctx, request, onProgress)

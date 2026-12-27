@@ -358,9 +358,10 @@ func (s *Service) startAttemptLocked(request connectionRequest, automatic bool) 
 		RateLimiter:       s.limiter,
 		SessionStorage:    s.sessionStorage(),
 	}, tgtransport.Events{
-		OnConnectionState: func(state tgtransport.ConnectionState) { s.handleConnectionState(generation, state) },
-		OnConnectionError: func(err error) { s.handleConnectionError(generation, err) },
-		OnFloodWait:       func(wait time.Duration) { s.handleFloodWait(generation, wait) },
+		OnConnectionState:   func(state tgtransport.ConnectionState) { s.handleConnectionState(generation, state) },
+		OnConnectionError:   func(err error) { s.handleConnectionError(generation, err) },
+		OnFloodWait:         func(wait time.Duration) { s.handleFloodWait(generation, wait) },
+		OnConcurrencyChange: func(int) { s.invalidate() },
 	})
 	if err != nil {
 		// Invalid parameters cannot be fixed by retrying.
@@ -770,10 +771,11 @@ func shouldRetryConnection(runErr, contextErr error, closed bool) bool {
 	return isTransientConnectionError(runErr)
 }
 
-// SetConcurrency changes the part concurrency from the next video on.
+// SetConcurrency changes the concurrency mode (0 for adaptive auto, or 4/8/12
+// fixed). It takes effect immediately, including for active uploads.
 func (s *Service) SetConcurrency(value int) (int, error) {
 	switch value {
-	case tgtransport.UploadConcurrencyCompatibility, tgtransport.UploadConcurrencyBalanced, tgtransport.UploadConcurrencyFast:
+	case tgtransport.UploadConcurrencyAuto, tgtransport.UploadConcurrencyCompatibility, tgtransport.UploadConcurrencyBalanced, tgtransport.UploadConcurrencyFast:
 	default:
 		return 0, errors.New("不支持的并发档位")
 	}

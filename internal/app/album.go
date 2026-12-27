@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/Jaaayden/telegram-uploader/internal/diagnostics"
@@ -59,6 +60,431 @@ func collectRunnableGroupLocked(jobs []model.Job, groupID string) []model.Job {
 		}
 	}
 	return members
+}
+
+func (c *Controller) runStageAlbumBatch(
+	ctx context.Context,
+	groupID string,
+	batch []model.Job,
+	channel model.Channel,
+	concurrency int,
+	stagedMetrics map[string]stagedTransfer,
+	stagedMetricsMu *sync.Mutex,
+) bool {
+	if len(batch) == 0 {
+		return true
+	}
+	workers := min(max(concurrency, 1), len(batch))
+	batchCtx, batchCancel := context.WithCancel(ctx)
+	defer batchCancel()
+
+	jobsCh := make(chan model.Job)
+	var (
+		wg        sync.WaitGroup
+		stopMu    sync.Mutex
+		fatalStop bool
+	)
+	markFatal := func() {
+		stopMu.Lock()
+		fatalStop = true
+		stopMu.Unlock()
+		batchCancel()
+	}
+
+	_ = diagnostics.Logf("album_stage_batch_start group=%s count=%d workers=%d", groupID, len(batch), workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobsCh {
+				if batchCtx.Err() != nil || c.queuePaused() || c.cancelAllRequestedLocked() {
+					return
+				}
+				if fatal := c.stageBatchMember(batchCtx, job, channel, stagedMetrics, stagedMetricsMu); fatal {
+					markFatal()
+					return
+				}
+			}
+		}()
+	}
+
+feed:
+	for _, job := range batch {
+		if batchCtx.Err() != nil || c.queuePaused() || c.cancelAllRequestedLocked() {
+			break
+		}
+		select {
+		case jobsCh <- job:
+		case <-batchCtx.Done():
+			break feed
+		}
+	}
+	close(jobsCh)
+	wg.Wait()
+
+	stopMu.Lock()
+	stopped := fatalStop
+	stopMu.Unlock()
+	if stopped || ctx.Err() != nil || c.queuePaused() || c.cancelAllRequestedLocked() {
+		return false
+	}
+	return true
+}
+
+func (c *Controller) stageBatchMember(
+	batchCtx context.Context,
+	job model.Job,
+	channel model.Channel,
+	stagedMetrics map[string]stagedTransfer,
+	stagedMetricsMu *sync.Mutex,
+) (fatal bool) {
+	memberCtx, memberCancel := context.WithCancel(batchCtx)
+	defer memberCancel()
+
+	jobBegan := time.Now()
+	stalledRetries := 0
+	totalRetries := 0
+	maxTotalRetries := max(len(c.uploadRetryDelays)*10, 50)
+	var activeAttempt uint64
+
+	defer func() {
+		c.mu.Lock()
+		delete(c.activeJobs, job.ID)
+		delete(c.cancelledJobs, job.ID)
+		c.syncActiveSummaryLocked()
+		c.notifyLocked()
+		c.mu.Unlock()
+	}()
+
+	finishRemovalIfPending := func() error {
+		c.mu.Lock()
+		_, pending := c.pendingRemoval[job.ID]
+		c.mu.Unlock()
+		if !pending {
+			return nil
+		}
+		return c.removeAfterTerminalPersist(job.ID)
+	}
+
+	var (
+		staged model.StagedMedia
+		err    error
+	)
+	for attempt := 0; ; attempt++ {
+		if err = memberCtx.Err(); err != nil {
+			break
+		}
+		if c.queuePaused() {
+			err = errQueuePaused
+			break
+		}
+		if attempt == 0 && c.beforeUploadAttempt != nil {
+			c.beforeUploadAttempt(job)
+		}
+
+		file, metadata, openErr := openVerifiedJob(job)
+		if openErr != nil {
+			err = openErr
+			break
+		}
+		if err = memberCtx.Err(); err != nil {
+			_ = file.Close()
+			break
+		}
+
+		now := time.Now()
+		c.mu.Lock()
+		if err = memberCtx.Err(); err != nil {
+			c.mu.Unlock()
+			_ = file.Close()
+			break
+		}
+		if c.paused || c.pauseRequested {
+			c.mu.Unlock()
+			_ = file.Close()
+			err = errQueuePaused
+			break
+		}
+		currentIndex := findJobIndexLocked(c.jobs, job.ID)
+		if currentIndex < 0 {
+			c.mu.Unlock()
+			_ = file.Close()
+			err = errQueueJobNotRunnable
+			break
+		}
+		current := &c.jobs[currentIndex]
+		validState := attempt == 0 && (current.State == model.JobQueued || current.State == model.JobInterrupted) ||
+			attempt > 0 && (current.State == model.JobUploading || current.State == model.JobQueued)
+		if !validState {
+			currentState := current.State
+			c.mu.Unlock()
+			_ = file.Close()
+			if currentState == model.JobCancelled {
+				err = errQueueJobCancelled
+			} else if attempt == 0 {
+				err = errQueueJobNotRunnable
+			} else {
+				err = fmt.Errorf("任务状态已变为 %s，停止上传", currentState)
+			}
+			break
+		}
+		current.Metadata = metadata
+		current.State = model.JobUploading
+		current.Uploaded = 0
+		current.BytesPerSecond = 0
+		if attempt == 0 {
+			current.StartedAt = &now
+		}
+		current.Error = ""
+		current.Note = ""
+		c.attemptRevision++
+		attemptID := c.attemptRevision
+		activeAttempt = attemptID
+		c.activeJobs[job.ID] = &activeJobState{
+			attempt: attemptID,
+			cancel:  memberCancel,
+		}
+		c.syncActiveSummaryLocked()
+		c.queueRevision++
+		c.notifyLocked()
+		c.mu.Unlock()
+
+		_ = diagnostics.Logf("upload_attempt_start id=%s attempt=%d retry=%d stage=true batch=true", job.ID, attemptID, stalledRetries)
+		if persistErr := c.persist(); persistErr != nil {
+			_ = file.Close()
+			err = fmt.Errorf("%w：保存上传状态失败：%v", errQueuePersistenceLost, persistErr)
+			break
+		}
+
+		c.mu.Lock()
+		ctxErr := memberCtx.Err()
+		paused := c.paused || c.pauseRequested
+		_, cancelled := c.cancelledJobs[job.ID]
+		c.mu.Unlock()
+		if ctxErr != nil {
+			_ = file.Close()
+			err = ctxErr
+			break
+		}
+		if cancelled {
+			_ = file.Close()
+			err = context.Canceled
+			break
+		}
+		if paused {
+			_ = file.Close()
+			err = errQueuePaused
+			break
+		}
+
+		gateway := c.currentGateway()
+		albumGateway, ok := gateway.(tgtransport.AlbumGateway)
+		if gateway == nil {
+			err = tgtransport.ErrNotConnected
+		} else if !ok {
+			err = errors.New("当前传输层不支持合并上传")
+		} else {
+			request := tgtransport.UploadRequest{
+				Channel:  channel,
+				Path:     job.Path,
+				File:     file,
+				Name:     job.Name,
+				RandomID: job.RandomID,
+				Metadata: metadata,
+			}
+			onProgress := func(progress model.Progress) {
+				c.applyProgressForAttempt(job.ID, attemptID, progress)
+			}
+			staged, err = albumGateway.StageVideo(memberCtx, request, onProgress)
+		}
+		_ = file.Close()
+		if err == nil {
+			break
+		}
+
+		if !isRetryableUploadError(memberCtx, err) || len(c.uploadRetryDelays) == 0 {
+			break
+		}
+		if stalledRetries >= len(c.uploadRetryDelays) {
+			err = fmt.Errorf("自动重试 %d 次后仍失败：%w", len(c.uploadRetryDelays), err)
+			break
+		}
+		if totalRetries >= maxTotalRetries {
+			err = fmt.Errorf("自动重试 %d 次后仍未完成：%w", totalRetries, err)
+			break
+		}
+		delay := c.uploadRetryDelays[stalledRetries]
+		stalledRetries++
+		totalRetries++
+		retryMessage := fmt.Sprintf(
+			"连接中断，%s 后自动重试（%d/%d）：%v",
+			formatRetryDelay(delay),
+			stalledRetries,
+			len(c.uploadRetryDelays),
+			err,
+		)
+		c.mu.Lock()
+		if c.paused || c.pauseRequested {
+			c.mu.Unlock()
+			err = errQueuePaused
+			break
+		}
+		if _, cancelled := c.cancelledJobs[job.ID]; cancelled {
+			c.mu.Unlock()
+			err = context.Canceled
+			break
+		}
+		if idx := findJobIndexLocked(c.jobs, job.ID); idx >= 0 {
+			c.jobs[idx].State = model.JobUploading
+			c.jobs[idx].Uploaded = 0
+			c.jobs[idx].BytesPerSecond = 0
+			c.jobs[idx].Note = ""
+			c.jobs[idx].Error = retryMessage
+		}
+		if st, ok := c.activeJobs[job.ID]; ok {
+			st.retryWait = true
+		}
+		c.syncActiveSummaryLocked()
+		c.queueRevision++
+		c.notifyLocked()
+		c.mu.Unlock()
+
+		if persistErr := c.persist(); persistErr != nil {
+			err = fmt.Errorf("%w：保存重试状态失败：%v", errQueuePersistenceLost, persistErr)
+			break
+		}
+		wait := c.uploadRetryWait
+		if wait == nil {
+			wait = waitForUploadRetry
+		}
+		waitErr := wait(memberCtx, delay)
+		c.mu.Lock()
+		if st, ok := c.activeJobs[job.ID]; ok {
+			st.retryWait = false
+		}
+		c.syncActiveSummaryLocked()
+		paused = c.paused || c.pauseRequested
+		c.mu.Unlock()
+		if waitErr != nil {
+			err = waitErr
+			break
+		}
+		if paused {
+			err = errQueuePaused
+			break
+		}
+	}
+
+	jobElapsed := time.Since(jobBegan)
+	if err == nil {
+		stagedMetricsMu.Lock()
+		stagedMetrics[job.ID] = stagedTransfer{bytes: job.Size, elapsed: jobElapsed}
+		stagedMetricsMu.Unlock()
+		_ = diagnostics.Logf(
+			"job_staged id=%s name=%q size=%d sent_bytes=%d elapsed=%s batch=true",
+			job.ID, job.Name, job.Size, job.Size, formatElapsed(jobElapsed),
+		)
+		c.mu.Lock()
+		if current := findJobIndexLocked(c.jobs, job.ID); current >= 0 {
+			c.jobs[current].State = model.JobQueued
+			c.jobs[current].Uploaded = c.jobs[current].Size
+			c.jobs[current].BytesPerSecond = 0
+			c.jobs[current].Staged = cloneStagedMedia(&staged)
+			c.jobs[current].Error = ""
+			c.jobs[current].Note = ""
+			clearResume(&c.jobs[current])
+			c.queueRevision++
+			c.notifyLocked()
+		}
+		c.mu.Unlock()
+		if persistErr := c.persist(); persistErr != nil {
+			c.clearPendingRemoval(job.ID)
+			c.setPersistenceError(persistErr)
+			return true
+		}
+		if removeErr := finishRemovalIfPending(); removeErr != nil {
+			c.setPersistenceError(removeErr)
+			return true
+		}
+		return false
+	}
+
+	_ = activeAttempt
+	c.mu.Lock()
+	_, cancelledSingle := c.cancelledJobs[job.ID]
+	cancelAll := c.cancelAllRequested
+	paused := c.paused || c.pauseRequested
+	interruptedByPauseNow := false
+	if st, ok := c.activeJobs[job.ID]; ok {
+		interruptedByPauseNow = st.interrupt
+	}
+	c.mu.Unlock()
+
+	if errors.Is(err, errQueueJobCancelled) || errors.Is(err, errQueueJobNotRunnable) {
+		return false
+	}
+	if errors.Is(err, errQueuePersistenceLost) {
+		c.clearPendingRemoval(job.ID)
+		_ = c.failJob(job.ID, err)
+		return true
+	}
+	if cancelledSingle || cancelAll || interruptedByPauseNow || errors.Is(err, errQueuePaused) || batchCtx.Err() != nil {
+		c.mu.Lock()
+		if current := findJobIndexLocked(c.jobs, job.ID); current >= 0 {
+			switch {
+			case cancelledSingle || cancelAll:
+				c.jobs[current].State = model.JobCancelled
+				c.jobs[current].Error = ""
+			case errors.Is(err, errQueuePaused) && !interruptedByPauseNow:
+				c.jobs[current].State = model.JobQueued
+				c.jobs[current].Error = ""
+			default:
+				c.jobs[current].State = model.JobInterrupted
+				if paused || interruptedByPauseNow {
+					c.jobs[current].Error = "队列已暂停，可重新开始当前任务"
+				} else {
+					c.jobs[current].Error = "程序关闭或连接中断，可重新开始上传"
+				}
+			}
+			c.jobs[current].BytesPerSecond = 0
+			c.jobs[current].Note = ""
+			c.queueRevision++
+			c.notifyLocked()
+		}
+		c.mu.Unlock()
+		if persistErr := c.persist(); persistErr != nil {
+			c.clearPendingRemoval(job.ID)
+			c.setPersistenceError(persistErr)
+			return true
+		}
+		if removeErr := finishRemovalIfPending(); removeErr != nil {
+			c.setPersistenceError(removeErr)
+			return true
+		}
+		if cancelAll || interruptedByPauseNow || batchCtx.Err() != nil {
+			return true
+		}
+		return false
+	}
+
+	c.emitLog(model.LogEntry{
+		TimeMs:    time.Now().UnixMilli(),
+		Kind:      "error",
+		JobID:     job.ID,
+		Name:      job.Name,
+		Size:      job.Size,
+		ElapsedMs: jobElapsed.Milliseconds(),
+		Summary:   "上传失败（耗时 " + formatElapsed(jobElapsed) + "）：" + err.Error(),
+	})
+	if persistErr := c.failJob(job.ID, err); persistErr != nil {
+		c.clearPendingRemoval(job.ID)
+		return true
+	}
+	if removeErr := finishRemovalIfPending(); removeErr != nil {
+		c.setPersistenceError(removeErr)
+		return true
+	}
+	return false
 }
 
 func (c *Controller) runSendAlbum(

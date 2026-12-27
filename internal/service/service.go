@@ -49,6 +49,7 @@ type Secrets interface {
 type Client interface {
 	tgtransport.Gateway
 	SetUploadConcurrency(int) int
+	EffectiveUploadConcurrency() int
 }
 
 // Host provides the few things that need a native window system.
@@ -382,7 +383,16 @@ func (s *Service) applySnapshot(snapshot coreapp.Snapshot) {
 
 func (s *Service) applyProgress(update coreapp.ProgressUpdate) {
 	s.mu.Lock()
-	if s.closed || update.JobID == "" || s.snapshot.ActiveID != update.JobID || s.snapshot.ActiveAttempt != update.AttemptID {
+	if s.closed || update.JobID == "" {
+		s.mu.Unlock()
+		return
+	}
+	activeMatch := s.snapshot.ActiveID == update.JobID && s.snapshot.ActiveAttempt == update.AttemptID
+	if !activeMatch && len(s.snapshot.ActiveAttempts) > 0 {
+		attempt, ok := s.snapshot.ActiveAttempts[update.JobID]
+		activeMatch = ok && attempt == update.AttemptID
+	}
+	if !activeMatch {
 		s.mu.Unlock()
 		return
 	}
