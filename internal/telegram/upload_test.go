@@ -13,6 +13,7 @@ import (
 	"github.com/gotd/td/telegram/message"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 )
 
 type zeroReader struct{}
@@ -440,5 +441,54 @@ func TestBuildUploadedVideoMediaSetsNosoundVideo(t *testing.T) {
 	}
 	if gotVideo.Duration != 12 || gotVideo.W != 720 || gotVideo.H != 1280 || !gotVideo.SupportsStreaming {
 		t.Fatalf("unexpected DocumentAttributeVideo: %+v", gotVideo)
+	}
+}
+
+type floodOnceInvoker struct {
+	calls int
+}
+
+func (f *floodOnceInvoker) Invoke(_ context.Context, _ bin.Encoder, _ bin.Decoder) error {
+	f.calls++
+	if f.calls == 1 {
+		return tgerr.New(420, "FLOOD_WAIT_0")
+	}
+	return nil
+}
+
+func TestFloodGateWrapRetriesAndNotifies(t *testing.T) {
+	var waited []time.Duration
+	gate := &floodGate{onWait: func(d time.Duration) { waited = append(waited, d) }}
+	invoker := &floodOnceInvoker{}
+	wrapped := gate.wrap(invoker)
+	if err := wrapped.Invoke(context.Background(), nil, nil); err != nil {
+		t.Fatalf("wrapped.Invoke() error = %v", err)
+	}
+	if invoker.calls != 2 {
+		t.Fatalf("calls = %d, want 2", invoker.calls)
+	}
+	if len(waited) != 1 || waited[0] != time.Second {
+		t.Fatalf("waited = %v, want [1s]", waited)
+	}
+}
+
+type falsePartSaver struct {
+	calls int
+}
+
+func (f *falsePartSaver) UploadSaveBigFilePart(context.Context, *tg.UploadSaveBigFilePartRequest) (bool, error) {
+	f.calls++
+	return false, nil
+}
+
+func TestResumableSavePartStopsAfterRepeatedFalse(t *testing.T) {
+	saver := &falsePartSaver{}
+	u := &resumableUpload{api: saver}
+	err := u.savePart(context.Background(), 12345, 0, 2, []byte("abc"))
+	if err == nil {
+		t.Fatal("savePart() = nil error, want error after repeated false acknowledgements")
+	}
+	if saver.calls != maxPartFalseRetries {
+		t.Fatalf("calls = %d, want %d", saver.calls, maxPartFalseRetries)
 	}
 }

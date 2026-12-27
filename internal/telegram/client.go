@@ -317,7 +317,7 @@ func (c *Client) Run(ctx context.Context) (retErr error) {
 		username, _ := status.User.GetUsername()
 		c.mu.Lock()
 		c.api = c.raw.API()
-		c.uploadAPI = tg.NewClient(uploadPool)
+		c.uploadAPI = tg.NewClient(c.flood.wrap(uploadPool))
 		c.runCtx = runCtx
 		c.identity = Identity{BotID: status.User.ID, Username: username, MaxUploadBytes: maxBytes, MaxUploadExact: maxUploadExact}
 		c.mu.Unlock()

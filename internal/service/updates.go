@@ -241,6 +241,7 @@ func (s *Service) DownloadUpdate() error {
 		case errors.Is(err, context.Canceled):
 			s.update.status = "available"
 		default:
+			_ = diagnostics.Logf("update_download_failed version=%q error_type=%T error=%q", release.Version, err, diagnostics.SummarizeError(err))
 			s.update.status = "error"
 			s.update.message = err.Error()
 		}

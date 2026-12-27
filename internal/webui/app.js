@@ -275,7 +275,7 @@
       }
       case 'sending': return { tone: 'accent', text: job.note || '正在提交频道消息…', bar: 1, actions: [] };
       case 'confirming': return {
-        tone: 'warn', text: '不确定是否已送达，请到频道里确认' + (job.error ? '（' + job.error + '）' : ''),
+        tone: 'warn', text: job.error || '不确定是否已送达，请到频道里确认',
         actions: [['mark-sent', '已送达'], ['retry-confirm', '重新上传'], ['skip', '跳过']],
       };
       case 'sent': {
@@ -1785,7 +1785,7 @@
       }
     });
     // Relative times ("今天 23:00") and flood-wait banners age without events.
-    setInterval(() => { if (S && (S.schedule.at || S.connection.floodWaitUntil)) renderAll(); }, 30000);
+    setInterval(() => { if (S && (S.schedule.at || S.connection.floodWaitUntil || S.connection.retryAt)) renderAll(); }, 30000);
   }
 
   async function start() {

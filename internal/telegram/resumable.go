@@ -22,6 +22,9 @@ const (
 	// bigFileThreshold is where Telegram switches to upload.saveBigFilePart.
 	// Only those uploads can be resumed; smaller files finish in seconds.
 	bigFileThreshold = 10 << 20
+	// maxPartFalseRetries caps consecutive false acknowledgements from
+	// upload.saveBigFilePart so a persistently rejected part cannot loop forever.
+	maxPartFalseRetries = 5
 )
 
 // ResumeToken identifies a partially uploaded big file on Telegram's side:
@@ -84,10 +87,14 @@ type resumableUpload struct {
 
 func newFileID() (int64, error) {
 	var raw [8]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return 0, err
+	for {
+		if _, err := rand.Read(raw[:]); err != nil {
+			return 0, err
+		}
+		if id := int64(binary.LittleEndian.Uint64(raw[:])); id != 0 {
+			return id, nil
+		}
 	}
-	return int64(binary.LittleEndian.Uint64(raw[:])), nil
 }
 
 func (u *resumableUpload) totalParts() int {
@@ -260,7 +267,11 @@ func (u *resumableUpload) pace(ctx context.Context, length int) error {
 }
 
 func (u *resumableUpload) savePart(ctx context.Context, fileID int64, part, totalParts int, data []byte) error {
+	rejects := 0
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		saved, err := u.api.UploadSaveBigFilePart(ctx, &tg.UploadSaveBigFilePartRequest{
 			FileID:         fileID,
 			FilePart:       part,
@@ -273,9 +284,13 @@ func (u *resumableUpload) savePart(ctx context.Context, fileID int64, part, tota
 			}
 			return fmt.Errorf("上传分片 %d 失败：%w", part, floodErr)
 		}
-		// A false result means the part was not stored; send it again.
+		// A false result means the part was not stored; retry a bounded number of times.
 		if saved {
 			return nil
+		}
+		rejects++
+		if rejects >= maxPartFalseRetries {
+			return fmt.Errorf("上传分片 %d 失败：Telegram 多次拒绝保存分片", part)
 		}
 	}
 }

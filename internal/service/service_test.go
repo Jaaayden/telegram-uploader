@@ -1583,3 +1583,77 @@ func TestJobViewForwardsNoteDuringUploading(t *testing.T) {
 		t.Fatalf("jobView.Note = %q, want 正在补传 42%%", view.Note)
 	}
 }
+
+func TestPostDropReconnectWatchdogTriggersRetry(t *testing.T) {
+	for _, state := range []tgtransport.ConnectionState{tgtransport.StateDisconnected, tgtransport.StateConnecting} {
+		t.Run(string(state), func(t *testing.T) {
+			root := t.TempDir()
+			paths := coreapp.Paths{
+				Root:     root,
+				Settings: filepath.Join(root, "settings.json"),
+				Queue:    filepath.Join(root, "queue.json"),
+				Session:  filepath.Join(root, "session.enc"),
+			}
+			controller := coreapp.NewController(queue.NewStore(paths.Queue), mover.New())
+			if err := controller.Load(); err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			var events tgtransport.Events
+			var client *fakeClient
+			svc, err := New(Options{
+				Controller:     controller,
+				Paths:          paths,
+				Secrets:        demo.NewSecrets(),
+				Host:           &fakeHost{},
+				ConnectTimeout: 60 * time.Millisecond,
+				NewClient: func(config tgtransport.Config, ev tgtransport.Events) (Client, error) {
+					mu.Lock()
+					events = ev
+					client = newFakeClient(config)
+					c := client
+					mu.Unlock()
+					return c, nil
+				},
+				PreventSleep: func() (platform.SleepGuard, error) { return noSleep{}, nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.Shutdown(true)
+			if err := svc.updateSettings(func(settings *coreapp.Settings) { settings.APIID = 42 }); err != nil {
+				t.Fatal(err)
+			}
+			svc.Start()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				mu.Lock()
+				c := client
+				mu.Unlock()
+				if c != nil {
+					close(c.ready)
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			for time.Now().Before(deadline) && svc.State().Connection.Status != "connected" {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if svc.State().Connection.Status != "connected" {
+				t.Fatalf("status = %q, want connected", svc.State().Connection.Status)
+			}
+			mu.Lock()
+			onState := events.OnConnectionState
+			mu.Unlock()
+			onState(state)
+
+			for time.Now().Before(deadline) && svc.State().Connection.Status != "retrying" {
+				time.Sleep(5 * time.Millisecond)
+			}
+			conn := svc.State().Connection
+			if conn.Status != "retrying" || !contains(conn.Message, "重连超时") {
+				t.Fatalf("expected retrying after %s watchdog timeout, got %+v", state, conn)
+			}
+		})
+	}
+}

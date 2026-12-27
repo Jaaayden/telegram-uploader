@@ -485,7 +485,7 @@ func (s *Service) handleConnectionState(generation uint64, state tgtransport.Con
 		// bounded by connectTimeout so bad networks back off cleanly.
 		s.connected = false
 		s.connecting = true
-		if state == tgtransport.StateDisconnected && s.identity.Username != "" && s.disconnectTimer == nil {
+		if s.identity.Username != "" && s.disconnectTimer == nil {
 			client := s.client
 			var timer *time.Timer
 			timer = time.AfterFunc(s.connectTimeout, func() {

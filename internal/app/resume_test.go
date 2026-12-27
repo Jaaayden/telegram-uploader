@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -258,8 +259,12 @@ func TestProgressAwareRetryResetsStalledCounterAndPreservesUploadedBytes(t *test
 	jobs := resumeTestJobs(t, 1)
 	// Append a valid MP4 "free" box so openVerifiedJob accepts a 10 MiB file
 	// where 512 KiB checkpoint ResumedBytes() values remain meaningful.
-	f, err := os.OpenFile(jobs[0].Path, os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(jobs[0].Path, os.O_RDWR, 0o600)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		_ = f.Close()
 		t.Fatal(err)
 	}
 	const extraBoxSize = 10 << 20

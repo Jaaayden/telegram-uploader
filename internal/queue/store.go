@@ -108,10 +108,16 @@ func (s Store) Load() ([]model.Job, model.Channel, bool, error) {
 		switch raw.Jobs[i].State {
 		case model.JobUploading:
 			raw.Jobs[i].State = model.JobInterrupted
-			raw.Jobs[i].Uploaded = 0
+			if raw.Jobs[i].UploadFileID != 0 && raw.Jobs[i].UploadParts > 0 && raw.Jobs[i].UploadPartSize > 0 && raw.Jobs[i].Size > 0 {
+				raw.Jobs[i].Uploaded = min(int64(raw.Jobs[i].UploadParts)*int64(raw.Jobs[i].UploadPartSize), raw.Jobs[i].Size)
+			} else {
+				raw.Jobs[i].Uploaded = 0
+			}
 		case model.JobSending, model.JobConfirming:
+			if raw.Jobs[i].State == model.JobSending || raw.Jobs[i].Error == "" {
+				raw.Jobs[i].Error = "程序在消息提交阶段中断；请先检查频道，避免重复发送"
+			}
 			raw.Jobs[i].State = model.JobConfirming
-			raw.Jobs[i].Error = "程序在消息提交阶段中断；请先检查频道，避免重复发送"
 		}
 	}
 

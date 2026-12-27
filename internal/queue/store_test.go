@@ -49,6 +49,8 @@ func TestStoreRoundTrip(t *testing.T) {
 			DocumentID:    12345,
 			AccessHash:    67890,
 			FileReference: []byte{1, 2, 3},
+			StagedAt:      &completed,
+			PreserveVideo: true,
 		},
 	}}
 	channel := model.Channel{ID: -100123, AccessHash: 456, Title: "Videos"}
@@ -121,10 +123,12 @@ func TestStoreLoadRecoversActiveJobs(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "queue.json")
 	jobs := []model.Job{
 		{ID: "uploading", State: model.JobUploading, Uploaded: 100, RandomID: 1},
-		{ID: "sending", State: model.JobSending, Uploaded: 200, RandomID: 2},
-		{ID: "confirming", State: model.JobConfirming, Uploaded: 300, RandomID: 3},
-		{ID: "sent", State: model.JobSent, Uploaded: 400, RandomID: 4},
-		{ID: "queued", State: model.JobQueued, Uploaded: 500, RandomID: 5},
+		{ID: "uploading-resumable", State: model.JobUploading, Uploaded: 999, Size: 2048, UploadFileID: 77, UploadParts: 2, UploadPartSize: 512, RandomID: 2},
+		{ID: "sending", State: model.JobSending, Uploaded: 200, RandomID: 3},
+		{ID: "confirming-empty", State: model.JobConfirming, Uploaded: 300, RandomID: 4},
+		{ID: "confirming-with-msg", State: model.JobConfirming, Uploaded: 350, Error: "自定义待确认提示", RandomID: 5},
+		{ID: "sent", State: model.JobSent, Uploaded: 400, RandomID: 6},
+		{ID: "queued", State: model.JobQueued, Uploaded: 500, RandomID: 7},
 	}
 	if err := Store(path).Save(jobs, model.Channel{}, false); err != nil {
 		t.Fatalf("Save() error = %v", err)
@@ -140,13 +144,21 @@ func TestStoreLoadRecoversActiveJobs(t *testing.T) {
 			if job.State != model.JobInterrupted || job.Uploaded != 0 {
 				t.Errorf("job %q = state %q, uploaded %d; want interrupted, 0", job.ID, job.State, job.Uploaded)
 			}
-		case "sending", "confirming":
+		case "uploading-resumable":
+			if job.State != model.JobInterrupted || job.Uploaded != 1024 {
+				t.Errorf("job %q = state %q, uploaded %d; want interrupted, 1024", job.ID, job.State, job.Uploaded)
+			}
+		case "sending", "confirming-empty":
 			if job.State != model.JobConfirming || job.Uploaded != jobs[i].Uploaded || job.Error == "" {
 				t.Errorf("job %q = state %q, uploaded %d, error %q; want confirming with original progress and recovery warning", job.ID, job.State, job.Uploaded, job.Error)
 			}
+		case "confirming-with-msg":
+			if job.State != model.JobConfirming || job.Error != "自定义待确认提示" {
+				t.Errorf("job %q = state %q, error %q; want existing error preserved", job.ID, job.State, job.Error)
+			}
 		}
 		switch job.ID {
-		case "uploading", "sending", "confirming":
+		case "uploading", "uploading-resumable", "sending", "confirming-empty", "confirming-with-msg":
 			if job.RandomID != int64(i+1) {
 				t.Errorf("job %q RandomID = %d, want %d", job.ID, job.RandomID, i+1)
 			}
@@ -325,7 +337,9 @@ func sameStaged(a, b *model.StagedMedia) bool {
 	}
 	return a.DocumentID == b.DocumentID &&
 		a.AccessHash == b.AccessHash &&
-		bytes.Equal(a.FileReference, b.FileReference)
+		bytes.Equal(a.FileReference, b.FileReference) &&
+		a.PreserveVideo == b.PreserveVideo &&
+		sameTime(a.StagedAt, b.StagedAt)
 }
 
 func sameTime(a, b *time.Time) bool {
