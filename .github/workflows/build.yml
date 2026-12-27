@@ -2,10 +2,36 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'test/**']
     tags: ['v*']
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'Native platform builds to run'
+        type: choice
+        default: all
+        options:
+          - all
+          - macos
+          - windows
+          - none
+      macos_runner:
+        description: 'macOS runner image'
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
+          - macos-15-intel
+      publish_nightly:
+        description: 'Publish rolling nightly prerelease (requires platforms=all)'
+        type: boolean
+        default: false
   schedule:
     # Weekly vulnerability scan: advisories appear without any code change.
     - cron: '17 3 * * 1'
@@ -14,9 +40,9 @@ permissions:
   contents: read
 
 # A newer push to the same pull request makes the older run pointless. Runs on
-# main and on tags are never cancelled: each one publishes a release.
+# main, test branches, and tags are never cancelled.
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -28,29 +54,37 @@ jobs:
   verify:
     name: Lint and test (Linux)
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
+        id: go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
-          # Cached below with restore-keys: setup-go's own cache is keyed on
-          # go.sum alone, so every dependency update would start cold.
+          # Cached below with separate module/build keys: setup-go's own cache
+          # omits the resolved Go patch version and build-cache role.
           cache: false
 
-      - name: Restore Go caches
+      - name: Restore Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-${{ runner.os }}-verify-${{ hashFiles('go.sum') }}
-          restore-keys: go-${{ runner.os }}-verify-
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-mod-${{ runner.os }}-
+
+      - name: Restore Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-verify-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ runner.arch }}-verify-${{ steps.go.outputs.go-version }}-
+            go-build-${{ runner.os }}-${{ runner.arch }}-verify-
 
       - name: Check version, formatting and modules
         shell: bash
@@ -71,11 +105,12 @@ jobs:
 
       # Every package builds without a C toolchain on Linux (the window has a
       # stub there), so the whole module is vetted and race-tested here. The
-      # Windows build is pure Go too and is vetted by cross-compiling.
-      - name: Vet (Linux and Windows)
+      # Windows build is pure Go too and is vetted and cross-built here.
+      - name: Vet and cross-build check (Linux and Windows)
         run: |
           go vet ./...
           GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=windows GOARCH=amd64 go build ./...
 
       - name: Race tests
         run: go test -race ./...
@@ -86,28 +121,37 @@ jobs:
   vulncheck:
     name: Vulnerability scan
     # Not required for publishing: new advisories must not block a release,
-    # but they should be visible on every run and weekly.
-    runs-on: ubuntu-latest
+    # but they should be visible on pushes, dispatches, and weekly scans.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
+        id: go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
           cache: false
 
-      - name: Restore Go caches
+      - name: Restore Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-${{ runner.os }}-vuln-${{ hashFiles('go.sum') }}
-          restore-keys: go-${{ runner.os }}-vuln-
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-mod-${{ runner.os }}-
+
+      - name: Restore Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-vuln-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ runner.arch }}-vuln-${{ steps.go.outputs.go-version }}-
+            go-build-${{ runner.os }}-${{ runner.arch }}-vuln-
 
       # The shipped platforms are scanned from Linux: both analyses are pure
       # Go (the macOS window shim is excluded without cgo and has a stub).
@@ -119,33 +163,50 @@ jobs:
 
   macos:
     name: macOS (arm64 and x86_64)
-    if: github.event_name != 'schedule'
-    runs-on: macos-15
+    needs: [verify]
+    if: >-
+      github.event_name != 'schedule' &&
+      (
+        startsWith(github.ref, 'refs/tags/v') ||
+        startsWith(github.ref, 'refs/heads/test/') ||
+        (github.event_name == 'workflow_dispatch' && (inputs.platforms == 'all' || inputs.platforms == 'macos'))
+      )
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 20
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
+        id: go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
           cache: false
 
-      - name: Restore Go caches
+      - name: Restore Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/go/pkg/mod
-            ~/Library/Caches/go-build
-          key: go-${{ runner.os }}-build-${{ hashFiles('go.sum') }}
-          restore-keys: go-${{ runner.os }}-build-
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-mod-${{ runner.os }}-
 
-      - name: Run vet and tests
+      - name: Restore Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/go-build
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-macos-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ runner.arch }}-macos-${{ steps.go.outputs.go-version }}-
+            go-build-${{ runner.os }}-${{ runner.arch }}-macos-
+
+      # Pure-Go packages are already race-tested in verify on Linux; focus
+      # macOS runner time on Darwin/cgo and platform-specific packages.
+      - name: Run Darwin vet and tests
         run: |
-          go vet ./...
-          go test ./...
+          go vet ./cmd/tg-video-uploader ./internal/shell ./internal/platform ./internal/mover ./internal/credentials ./internal/update
+          go test ./internal/shell ./internal/platform ./internal/mover ./internal/credentials ./internal/update
 
       - name: Compute build version
         id: version
@@ -157,8 +218,7 @@ jobs:
             echo "value=${base}-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
 
-      # Both architectures are built on the one Apple-silicon runner; the
-      # Intel build only needs clang's -arch flag.
+      # Both architectures are built on a single macOS runner via clang -arch.
       - name: Build and package both architectures
         env:
           BUILD_VERSION: ${{ steps.version.outputs.value }}
@@ -183,8 +243,9 @@ jobs:
       - name: Smoke-test the packaged application
         timeout-minutes: 3
         run: |
-          build/arm64/TelegramVideoUploader.app/Contents/MacOS/TelegramVideoUploader --version
-          build/arm64/TelegramVideoUploader.app/Contents/MacOS/TelegramVideoUploader --smoke
+          host_arch="$(uname -m)"
+          "build/${host_arch}/TelegramVideoUploader.app/Contents/MacOS/TelegramVideoUploader" --version
+          "build/${host_arch}/TelegramVideoUploader.app/Contents/MacOS/TelegramVideoUploader" --smoke
 
       - name: Upload application artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -195,8 +256,15 @@ jobs:
 
   windows:
     name: Windows amd64
-    if: github.event_name != 'schedule'
-    runs-on: windows-latest
+    needs: [verify]
+    if: >-
+      github.event_name != 'schedule' &&
+      (
+        startsWith(github.ref, 'refs/tags/v') ||
+        startsWith(github.ref, 'refs/heads/test/') ||
+        (github.event_name == 'workflow_dispatch' && (inputs.platforms == 'all' || inputs.platforms == 'windows'))
+      )
+    runs-on: windows-2025
     timeout-minutes: 20
     env:
       # Pure Go: no C compiler, no cgo build of a GUI toolkit.
@@ -206,20 +274,28 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
+        id: go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
           cache: false
 
-      - name: Restore Go caches
+      - name: Restore Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~\go\pkg\mod
-            ~\AppData\Local\go-build
-          key: go-${{ runner.os }}-build-${{ hashFiles('go.sum') }}
-          restore-keys: go-${{ runner.os }}-build-
+          path: ~\go\pkg\mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-mod-${{ runner.os }}-
+
+      - name: Restore Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\AppData\Local\go-build
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-windows-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ runner.arch }}-windows-${{ steps.go.outputs.go-version }}-
+            go-build-${{ runner.os }}-${{ runner.arch }}-windows-
 
       - name: Run vet and tests
         run: |
@@ -273,12 +349,11 @@ jobs:
     needs: [verify, macos, windows]
     if: >-
       success() &&
-      github.event_name == 'push' &&
       (
-        github.ref == 'refs/heads/main' ||
-        startsWith(github.ref, 'refs/tags/v')
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_nightly && inputs.platforms == 'all')
       )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
       group: release-${{ github.ref }}
@@ -313,7 +388,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
             # One rolling prerelease instead of a new permanent release per push.
             tag="nightly"
             title="Nightly build (${GITHUB_SHA:0:12})"
@@ -337,7 +412,11 @@ jobs:
               release-assets/* \
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
+              --draft \
               --title "$title" \
-              --generate-notes \
+              --generate-notes
+            gh release edit "$tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft=false \
               --latest
           fi

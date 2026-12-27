@@ -133,7 +133,7 @@ flowchart LR
 | Windows（64 位） | `TelegramVideoUploader-windows-amd64.exe` | Windows 10 / 11 + Microsoft Edge WebView2 运行时（Win11 及已更新 Win10 自带；缺失时应用会提示微软官方地址） |
 | 校验文件 | `SHA256SUMS` | 核对下载文件完整性 |
 
-- `v*` 为正式版本；`nightly` 为始终指向 `main` 最新提交的滚动预览版（每次推送替换，不累积旧版）。应用内更新仅检查**正式版** `releases/latest`，启动后及每 24 小时检查一次（可在设置中关闭），若启用 `SOCKS5` 代理更新也会走代理；校验通过后暂存旧版本（macOS：`.TelegramVideoUploader.app.previous`；Windows：`*.exe.old`），新版本成功启动后自动清理。
+- `v*` 为正式版本；`nightly` 为按需通过 `workflow_dispatch`（勾选 `publish_nightly=true`）刷新的滚动预览版。应用内更新仅检查**正式版** `releases/latest`，启动后及每 24 小时检查一次（可在设置中关闭），若启用 `SOCKS5` 代理更新也会走代理；校验通过后暂存旧版本（macOS：`.TelegramVideoUploader.app.previous`；Windows：`*.exe.old`），新版本成功启动后自动清理。
 - **自动更新边界**：上传进行中不能重启更新；macOS 请先拖到“应用程序”文件夹再打开（直接在“下载”目录会触发只读的 App Translocation 无法自更新）；安装目录不可写、开发构建或 `--demo` 模式均无法自动更新。
 
 > [!IMPORTANT]
@@ -302,12 +302,12 @@ go run ./cmd/tg-video-uploader --smoke                          # 自检：开�
 
 | 检查 | 运行环境 | 内容 |
 | :--- | :--- | :--- |
-| Lint and test | Linux | `check-version.sh`、`gofmt -l .`、`go mod verify`、`go mod tidy -diff`、`go vet ./...`（含交叉检查 Windows）、`go test -race ./...`、`staticcheck@v0.8.2` |
-| macOS | `macos-15` | `go vet`、`go test`，构建 arm64 / x86_64 两个压缩包（12 MiB 预算），运行 `--version` 与 `--smoke` |
-| Windows | `windows-latest` | `go vet`、`go test`，纯 Go 构建 exe（30 MiB 预算），运行真实 WebView2 `--smoke` |
-| Vulnerability scan | Linux | 每周及每次运行 `govulncheck@v1.9.0`（覆盖 `windows/amd64` 与 `darwin/arm64`，仅提示不阻塞发版） |
+| Lint and test | `ubuntu-24.04` | `check-version.sh`、`gofmt -l .`、`go mod verify`、`go mod tidy -diff`、`go vet ./...`（含交叉检查 Windows）、Windows 交叉编译、`go test -race ./...`、`staticcheck@v0.8.2` |
+| macOS | `macos-15`（可选） | 仅 `v*` tag、`test/**` 与手动触发：Darwin 平台 vet/单测，构建 arm64 / x86_64 两个压缩包（12 MiB 预算），运行 `--version` 与 `--smoke` |
+| Windows | `windows-2025` | 仅 `v*` tag、`test/**` 与手动触发：`go vet`、`go test`，纯 Go 构建 exe（30 MiB 预算），运行真实 WebView2 `--smoke` |
+| Vulnerability scan | `ubuntu-24.04` | 每周及非 PR 运行 `govulncheck@v1.9.0`（覆盖 `windows/amd64` 与 `darwin/arm64`，仅提示不阻塞发版） |
 
-发布流程（维护者）：同步更新 `VERSION` 与 `internal/buildinfo/buildinfo.go`（单测校验一致）→ 合并 `main` 自动刷新滚动 `nightly` 预发布 → 推送 `vX.Y.Z` tag 自动生成正式 Release 与 `SHA256SUMS`。**勿修改三个资产文件名**，应用内更新依赖它们。
+发布流程（维护者）：同步更新 `VERSION` 与 `internal/buildinfo/buildinfo.go`（单测校验一致）→ 需要预览版时手动触发 `workflow_dispatch`（`platforms=all` 且 `publish_nightly=true`）刷新滚动 `nightly` 预发布 → 推送 `vX.Y.Z` tag 自动以 draft → publish 原子方式生成正式 Release 与 `SHA256SUMS`。**勿修改三个资产文件名**，应用内更新依赖它们。
 
 </details>
 

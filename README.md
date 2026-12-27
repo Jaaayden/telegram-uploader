@@ -132,7 +132,7 @@ Download the package matching your system from [GitHub Releases](https://github.
 | Windows (64-bit) | `TelegramVideoUploader-windows-amd64.exe` | Windows 10 / 11 + Microsoft Edge WebView2 Runtime (built into Win11 &amp; updated Win10; app shows official install URL if missing) |
 | Checksums | `SHA256SUMS` | Verify integrity of downloaded assets |
 
-- `v*` tags are stable releases; `nightly` is a rolling prerelease from `main` (replaced on each push). The in-app updater only checks **stable** `releases/latest`, checks on launch and every 24 hours (toggleable), uses your configured SOCKS5 proxy, verifies byte size and `SHA256SUMS`, and keeps the previous copy beside the new one until the next healthy launch (macOS: `.TelegramVideoUploader.app.previous`; Windows: `*.exe.old`).
+- `v*` tags are stable releases; `nightly` is a rolling prerelease published on demand via `workflow_dispatch` (with `publish_nightly=true`). The in-app updater only checks **stable** `releases/latest`, checks on launch and every 24 hours (toggleable), uses your configured SOCKS5 proxy, verifies byte size and `SHA256SUMS`, and keeps the previous copy beside the new one until the next healthy launch (macOS: `.TelegramVideoUploader.app.previous`; Windows: `*.exe.old`).
 - **Auto-update boundaries:** Updates cannot install while an upload is running, from a read-only folder, or while macOS runs the app via App Translocation (drag the `.app` to `/Applications` first). Development and `--demo` builds disable the updater.
 
 > [!IMPORTANT]
@@ -283,12 +283,12 @@ go run ./cmd/tg-video-uploader --smoke                          # Open window, c
 
 | Job | Runner | Checks |
 | :--- | :--- | :--- |
-| Lint and test | Linux | `check-version.sh`, `gofmt -l .`, `go mod verify`, `go mod tidy -diff`, `go vet ./...` (Linux &amp; Windows), `go test -race ./...`, `staticcheck@v0.8.2` |
-| macOS | `macos-15` | `go vet`, `go test`, builds arm64 &amp; x86_64 zips (12 MiB budget), runs `--version` &amp; `--smoke` |
-| Windows | `windows-latest` | `go vet`, `go test`, pure-Go exe build (30 MiB budget), runs `--smoke` against WebView2 |
-| Vulnerability scan | Linux | Weekly &amp; per-run `govulncheck@v1.9.0` for `windows/amd64` and `darwin/arm64` (advisory) |
+| Lint and test | `ubuntu-24.04` | `check-version.sh`, `gofmt -l .`, `go mod verify`, `go mod tidy -diff`, `go vet ./...` (Linux &amp; Windows), Windows cross-build, `go test -race ./...`, `staticcheck@v0.8.2` |
+| macOS | `macos-15` (selectable) | Runs on `v*` tags, `test/**`, and manual dispatch: Darwin vet/tests, builds arm64 &amp; x86_64 zips (12 MiB budget), runs `--version` &amp; `--smoke` |
+| Windows | `windows-2025` | Runs on `v*` tags, `test/**`, and manual dispatch: `go vet`, `go test`, pure-Go exe build (30 MiB budget), runs `--smoke` against WebView2 |
+| Vulnerability scan | `ubuntu-24.04` | Weekly &amp; non-PR runs `govulncheck@v1.9.0` for `windows/amd64` and `darwin/arm64` (advisory) |
 
-Release steps (maintainers): keep `VERSION` and `internal/buildinfo/buildinfo.go` in sync (checked by tests), merge to `main` to refresh `nightly`, or push tag `vX.Y.Z` to publish a stable release with `SHA256SUMS`. Keep asset filenames unchanged because the in-app updater depends on them.
+Release steps (maintainers): keep `VERSION` and `internal/buildinfo/buildinfo.go` in sync (checked by tests), trigger `workflow_dispatch` with `platforms=all` and `publish_nightly=true` when you want a rolling `nightly` prerelease, or push tag `vX.Y.Z` to publish a stable release atomically (draft → publish) with `SHA256SUMS`. Keep asset filenames unchanged because the in-app updater depends on them.
 
 </details>
 
