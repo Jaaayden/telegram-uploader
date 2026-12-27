@@ -260,13 +260,18 @@
     const withCap = (list) => (canCap ? [['edit-caption', 'Caption'], ...list] : list);
     switch (job.state) {
       case 'queued':
+        if (job.staged && job.error) return { tone: 'warn', text: job.error, bar: 1, actions: withCap([['cancel', '取消']]) };
         if (job.staged) return { tone: 'accent', text: '已上传，等待同组合并发送', bar: 1, actions: withCap([['cancel', '取消']]) };
+        if (job.error) return { tone: 'warn', text: warn + job.error, actions: withCap([['cancel', '取消']]) };
         return { tone: '', text: warn + '等待上传', actions: withCap([['cancel', '取消']]) };
       case 'oversize': return { tone: 'warn', text: '超过 Bot 的上传上限，不会上传', actions: [['move-file', '移动']] };
       case 'uploading': {
+        const bar = job.size > 0 ? job.uploaded / job.size : 0;
+        if (job.note) return { tone: 'accent', text: warn + job.note, bar, actions: [['cancel', '取消']] };
+        if (job.error) return { tone: 'warn', text: warn + job.error, bar, actions: [['cancel', '取消']] };
         const percent = job.size > 0 ? Math.floor((job.uploaded / job.size) * 100) : 0;
         const rate = job.speed > 0 ? ' · ' + speed(job.speed) : '';
-        return { tone: 'accent', text: `${warn}上传中 ${percent}%${rate}`, bar: job.size > 0 ? job.uploaded / job.size : 0, actions: [['cancel', '取消']] };
+        return { tone: 'accent', text: `${warn}上传中 ${percent}%${rate}`, bar, actions: [['cancel', '取消']] };
       }
       case 'sending': return { tone: 'accent', text: job.note || '正在提交频道消息…', bar: 1, actions: [] };
       case 'confirming': return {
@@ -312,7 +317,7 @@
       const previous = jobs.get(job.id);
       // The transfer rate only travels in progress events; keep it while the
       // row is still uploading.
-      if (previous && job.state === 'uploading') job.speed = previous.speed;
+      if (previous && job.state === 'uploading' && !job.error) job.speed = previous.speed;
       jobs.set(job.id, job);
     }
     if (delta.order) {
@@ -402,7 +407,7 @@
       case 'connected':
         return { dot: 'ok', title: channel ? '发送到 ' + channel : '已连接，还没有绑定频道', sub: '@' + c.bot };
       case 'connecting': return { dot: 'busy', title: '正在连接 Telegram…', sub: channel };
-      case 'retrying': return { dot: 'busy', title: 'Telegram 暂时连不上', sub: '会自动重试' };
+      case 'retrying': return { dot: 'busy', title: 'Telegram 暂时连不上', sub: c.message || '会自动重试' };
       case 'error': return { dot: 'bad', title: '连接失败，请检查设置', sub: c.message };
       case 'unconfigured': return { dot: '', title: '还没有连接 Telegram', sub: '点这里填写凭据' };
       default: return { dot: '', title: 'Telegram 未连接', sub: channel };
@@ -671,7 +676,7 @@
   }
 
   // ---------- settings panel & upload log panel ----------
-  let formLoaded = false;
+  let formLoaded = false, connSaving = false;
   function openSettings(section) {
     $('logPanel').hidden = true;
     $('settings').hidden = false;
@@ -758,6 +763,7 @@
     $('fProxyAddress').value = s.proxyAddress || '';
     $('fProxyUser').value = s.proxyUsername || '';
     $('fProxyPass').value = '';
+    $('fClearProxyPass').checked = false;
     $('proxyFields').hidden = !s.proxyEnabled;
     formLoaded = true;
   }
@@ -776,15 +782,29 @@
     $('fApiHash').placeholder = s.hasApiHash ? '已保存（留空则不修改）' : '从 my.telegram.org 获取';
     $('fBotToken').placeholder = s.hasBotToken ? '已保存（留空则不修改）' : '从 BotFather 获取';
     $('fProxyPass').placeholder = s.hasProxyPassword ? '已保存（留空则不修改）' : '';
+    $('clearProxyPassRow').hidden = !s.hasProxyPassword;
     const locked = q.running || S.move.active;
     for (const input of $('connForm').querySelectorAll('input')) input.disabled = locked;
-    $('connSave').disabled = locked || c.status === 'connecting';
-    $('connSave').textContent = c.status === 'connected' ? '保存并重新连接' : '保存并连接';
+    $('connSave').disabled = locked || connSaving;
+    $('connSave').textContent = (c.status === 'connected' || c.status === 'connecting' || c.status === 'retrying') ? '应用并重新连接' : '保存并连接';
+    const alt = $('connAlt');
+    const configured = s.apiId > 0 && s.hasApiHash && s.hasBotToken;
+    if (!locked && c.status === 'connecting') {
+      alt.hidden = false; alt.disabled = connSaving; alt.textContent = '取消连接'; alt.dataset.act = 'disconnect';
+    } else if (!locked && c.status === 'retrying') {
+      alt.hidden = false; alt.disabled = connSaving; alt.textContent = '立即重试'; alt.dataset.act = 'reconnect';
+    } else if (!locked && (c.status === 'error' || c.status === 'disconnected') && configured) {
+      alt.hidden = false; alt.disabled = connSaving; alt.textContent = '重新连接'; alt.dataset.act = 'reconnect';
+    } else {
+      alt.hidden = true; alt.dataset.act = '';
+    }
+    const retryNote = c.status === 'retrying' && c.retryAt > Date.now() ? ' · 将在 ' + clock(c.retryAt) + ' 重试' : '';
     $('connStatus').textContent = locked ? '上传或移动进行中，暂时不能修改'
       : c.status === 'connected' ? '已连接 @' + c.bot
-      : c.status === 'connecting' ? '正在连接…'
-      : c.status === 'retrying' ? '暂时连不上，会自动重试'
-      : c.status === 'error' ? c.message : '';
+      : c.status === 'connecting' ? '正在连接…（可随时修改代理设置并点击“应用并重新连接”）'
+      : c.status === 'retrying' ? (c.message || '暂时连不上，会自动重试') + retryNote
+      : c.status === 'error' ? (c.message || '连接失败')
+      : c.status === 'disconnected' ? '已断开连接' : '';
 
     $('channelName').textContent = S.channel.id ? S.channel.title : '尚未绑定';
     $('bindBtn').textContent = S.channel.id ? '更换频道' : '绑定频道';
@@ -1558,20 +1578,31 @@
     $('limitCustomForm').onsubmit = submitLimit('limitCustom');
     $('limitForm').onsubmit = submitLimit('limitInput');
     $('fProxyEnabled').onchange = () => { $('proxyFields').hidden = !$('fProxyEnabled').checked; };
+    $('fProxyPass').oninput = () => { if ($('fProxyPass').value) $('fClearProxyPass').checked = false; };
+    $('connAlt').onclick = () => { if ($('connAlt').dataset.act) run($('connAlt').dataset.act); };
     $('fAutoUpdate').onchange = () => run('setAutoUpdateCheck', { enabled: $('fAutoUpdate').checked });
     $('fPersistLogs').onchange = () => run('setPersistLogs', { enabled: $('fPersistLogs').checked });
     $('connForm').onsubmit = async (event) => {
       event.preventDefault();
+      if (connSaving) return;
       const secret = (id) => ($(id).value.trim() ? $(id).value.trim() : null);
-      const ok = await run('saveConnection', {
-        apiId: parseInt($('fApiId').value.trim(), 10) || 0,
-        apiHash: secret('fApiHash'), botToken: secret('fBotToken'),
-        proxyEnabled: $('fProxyEnabled').checked,
-        proxyAddress: $('fProxyAddress').value.trim(), proxyUsername: $('fProxyUser').value.trim(),
-        // An untouched password field keeps the stored password.
-        proxyPassword: $('fProxyPass').value ? $('fProxyPass').value : null,
-      });
-      if (ok) { $('fApiHash').value = ''; $('fBotToken').value = ''; $('fProxyPass').value = ''; }
+      const proxyPassword = $('fClearProxyPass').checked ? '' : ($('fProxyPass').value ? $('fProxyPass').value : null);
+      connSaving = true;
+      renderSettings();
+      let ok = false;
+      try {
+        ok = await run('saveConnection', {
+          apiId: parseInt($('fApiId').value.trim(), 10) || 0,
+          apiHash: secret('fApiHash'), botToken: secret('fBotToken'),
+          proxyEnabled: $('fProxyEnabled').checked,
+          proxyAddress: $('fProxyAddress').value.trim(), proxyUsername: $('fProxyUser').value.trim(),
+          proxyPassword,
+        });
+      } finally {
+        connSaving = false;
+        renderSettings();
+      }
+      if (ok) { $('fApiHash').value = ''; $('fBotToken').value = ''; $('fProxyPass').value = ''; $('fClearProxyPass').checked = false; }
     };
     $('filters').addEventListener('click', (event) => {
       const tab = event.target.closest('[data-filter]');

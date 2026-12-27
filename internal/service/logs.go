@@ -257,12 +257,36 @@ func parseDiskLogMessage(ts string, message string) (model.LogEntry, bool) {
 			Name:    fields["name"],
 			Summary: "已移动到 " + dest,
 		}, true
+	case "album_send_end":
+		if fields["success"] == "true" {
+			return model.LogEntry{}, false
+		}
+		if fields["outcome_unknown"] == "true" {
+			summary := fmt.Sprintf("合并消息（%s 个视频）提交结果不确定，请先检查频道（耗时 %s）", fields["count"], fields["elapsed"])
+			return model.LogEntry{
+				TimeMs:  t.UnixMilli(),
+				Kind:    "warn",
+				Name:    fields["name"],
+				Summary: summary,
+			}, true
+		}
+		summary := fmt.Sprintf("合并发送失败（%s 个视频，耗时 %s）", fields["count"], fields["elapsed"])
+		if fields["error"] != "" {
+			summary += "：" + fields["error"]
+		}
+		return model.LogEntry{
+			TimeMs:  t.UnixMilli(),
+			Kind:    "error",
+			Name:    fields["name"],
+			Summary: summary,
+		}, true
 	case "job_attempt_end":
 		if fields["outcome_unknown"] == "true" {
 			return model.LogEntry{
 				TimeMs:  t.UnixMilli(),
 				Kind:    "warn",
 				JobID:   fields["id"],
+				Name:    fields["name"],
 				Summary: "提交结果不确定，请先检查频道（耗时 " + fields["elapsed"] + "）",
 			}, true
 		}
@@ -271,14 +295,20 @@ func parseDiskLogMessage(ts string, message string) (model.LogEntry, bool) {
 				TimeMs:  t.UnixMilli(),
 				Kind:    "warn",
 				JobID:   fields["id"],
+				Name:    fields["name"],
 				Summary: "已取消/暂停（耗时 " + fields["elapsed"] + "）",
 			}, true
+		}
+		summary := "上传尝试失败（耗时 " + fields["elapsed"] + "）"
+		if fields["error"] != "" {
+			summary += "：" + fields["error"]
 		}
 		return model.LogEntry{
 			TimeMs:  t.UnixMilli(),
 			Kind:    "error",
 			JobID:   fields["id"],
-			Summary: "上传尝试失败（耗时 " + fields["elapsed"] + "）",
+			Name:    fields["name"],
+			Summary: summary,
 		}, true
 	case "queue_stop":
 		sent, _ := strconv.Atoi(fields["sent"])

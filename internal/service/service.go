@@ -24,6 +24,8 @@ import (
 const (
 	connectionRetryInitial = 5 * time.Second
 	connectionRetryMaximum = time.Minute
+	defaultConnectTimeout  = 30 * time.Second
+	connStateLogInterval   = 5 * time.Second
 	stopTimeout            = 5 * time.Second
 	// stateCoalesce merges bursts of small changes into one state event.
 	stateCoalesce = 40 * time.Millisecond
@@ -83,19 +85,24 @@ type Options struct {
 	Notices []string
 	// PreventSleep keeps the machine awake during uploads.
 	PreventSleep func() (platform.SleepGuard, error)
+	// ConnectTimeout bounds how long an initial Telegram connect or a post-drop
+	// reconnect may stay in "connecting" before failing or backing off.
+	// Zero uses defaultConnectTimeout.
+	ConnectTimeout time.Duration
 }
 
 // Service is safe for concurrent use.
 type Service struct {
-	controller *coreapp.Controller
-	paths      coreapp.Paths
-	secrets    Secrets
-	host       Host
-	newClient  func(tgtransport.Config, tgtransport.Events) (Client, error)
-	updater    *update.Updater
-	keepAwake  func() (platform.SleepGuard, error)
-	limiter    *tgtransport.RateLimiter
-	scheduler  *scheduleCoordinator
+	controller     *coreapp.Controller
+	paths          coreapp.Paths
+	secrets        Secrets
+	host           Host
+	newClient      func(tgtransport.Config, tgtransport.Events) (Client, error)
+	updater        *update.Updater
+	keepAwake      func() (platform.SleepGuard, error)
+	limiter        *tgtransport.RateLimiter
+	scheduler      *scheduleCoordinator
+	connectTimeout time.Duration
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -120,19 +127,28 @@ type Service struct {
 
 	cached cachedSecrets
 
-	client        Client
-	clientCancel  context.CancelFunc
-	generation    uint64
-	connecting    bool
-	connected     bool
-	identity      tgtransport.Identity
-	configErr     error
-	applied       *connectionRequest
-	pending       *connectionRequest
-	retryDelay    time.Duration
-	retryTimer    *time.Timer
-	retryAt       time.Time
-	floodWaitTill time.Time
+	client              Client
+	clientCancel        context.CancelFunc
+	generation          uint64
+	connecting          bool
+	connected           bool
+	attemptAuto         bool
+	disconnectRequested bool
+	identity            tgtransport.Identity
+	configErr           error
+	lastConnErr         error
+	timeoutErr          error
+	lastRetryMsg        string
+	applied             *connectionRequest
+	pending             *connectionRequest
+	retryDelay          time.Duration
+	retryTimer          *time.Timer
+	retryAt             time.Time
+	disconnectTimer     *time.Timer
+	floodWaitTill       time.Time
+	lastLogConnGen      uint64
+	lastLogConnAt       time.Time
+	suppressedConnLogs  int
 
 	snapshot    coreapp.Snapshot
 	stats       queueStats
@@ -171,18 +187,19 @@ func New(options Options) (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{
-		controller: options.Controller,
-		paths:      options.Paths,
-		secrets:    options.Secrets,
-		host:       options.Host,
-		newClient:  options.NewClient,
-		updater:    options.Updater,
-		keepAwake:  options.PreventSleep,
-		rootCtx:    ctx,
-		rootCancel: cancel,
-		dirty:      make(chan struct{}, 1),
-		notices:    append([]string(nil), options.Notices...),
-		sentJobs:   make(map[string]JobView),
+		controller:     options.Controller,
+		paths:          options.Paths,
+		secrets:        options.Secrets,
+		host:           options.Host,
+		newClient:      options.NewClient,
+		updater:        options.Updater,
+		keepAwake:      options.PreventSleep,
+		connectTimeout: options.ConnectTimeout,
+		rootCtx:        ctx,
+		rootCancel:     cancel,
+		dirty:          make(chan struct{}, 1),
+		notices:        append([]string(nil), options.Notices...),
+		sentJobs:       make(map[string]JobView),
 	}
 	if s.newClient == nil {
 		s.newClient = func(config tgtransport.Config, events tgtransport.Events) (Client, error) {
@@ -191,6 +208,9 @@ func New(options Options) (*Service, error) {
 	}
 	if s.keepAwake == nil {
 		s.keepAwake = platform.PreventSleep
+	}
+	if s.connectTimeout <= 0 {
+		s.connectTimeout = defaultConnectTimeout
 	}
 	if s.updater != nil {
 		if s.updater.HTTPClient == nil {
@@ -508,6 +528,10 @@ func (s *Service) Shutdown(cancelQueue bool) bool {
 	if s.retryTimer != nil {
 		s.retryTimer.Stop()
 		s.retryTimer = nil
+	}
+	if s.disconnectTimer != nil {
+		s.disconnectTimer.Stop()
+		s.disconnectTimer = nil
 	}
 	updateCancel := s.update.cancel
 	s.mu.Unlock()

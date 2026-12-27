@@ -81,7 +81,7 @@ func computeStats(jobs []model.Job) queueStats {
 
 func jobView(job model.Job, removing bool) JobView {
 	note := ""
-	if job.State == model.JobSending {
+	if job.State == model.JobSending || job.State == model.JobUploading {
 		note = job.Note
 	}
 	var completedAt int64

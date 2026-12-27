@@ -76,6 +76,7 @@ type BindingEvent struct {
 
 type Events struct {
 	OnConnectionState func(ConnectionState)
+	OnConnectionError func(error)
 	OnFloodWait       func(time.Duration)
 }
 

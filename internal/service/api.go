@@ -63,6 +63,8 @@ func (s *Service) Handle(method string, params json.RawMessage) (any, error) {
 		return nil, s.SaveConnection(input)
 	case "reconnect":
 		return nil, s.Reconnect()
+	case "disconnect":
+		return nil, s.Disconnect()
 	case "beginBinding":
 		code, err := s.BeginBinding()
 		if err != nil {

@@ -156,11 +156,13 @@ window.addEventListener('error', function (event) {
             <label class="field"><span>用户名（可选）</span><input id="fProxyUser" class="input"></label>
             <label class="field"><span>密码（可选）</span><input id="fProxyPass" class="input" type="password"></label>
           </div>
+          <label id="clearProxyPassRow" class="check" hidden><input id="fClearProxyPass" type="checkbox"><span>清除已保存的代理密码</span></label>
         </div>
-        <div class="row">
+        <div class="row wrap">
           <button id="connSave" class="btn primary" type="submit">保存并连接</button>
-          <span id="connStatus" class="status-text"></span>
+          <button id="connAlt" class="btn" type="button" hidden></button>
         </div>
+        <p id="connStatus" class="status-text hint"></p>
       </form>
     </section>
 

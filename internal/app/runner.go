@@ -152,14 +152,6 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 			c.setPersistenceError(err)
 		}
 		cancel()
-		if runDone != nil {
-			c.mu.Lock()
-			close(runDone)
-			if c.runDone == runDone {
-				c.runDone = nil
-			}
-			c.mu.Unlock()
-		}
 		stopped := time.Now()
 		avgQueueSpeed := transferRate(stats.bytes, stats.elapsed)
 		_ = diagnostics.Logf(
@@ -186,6 +178,14 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 					formatRate(avgQueueSpeed),
 				),
 			})
+		}
+		if runDone != nil {
+			c.mu.Lock()
+			close(runDone)
+			if c.runDone == runDone {
+				c.runDone = nil
+			}
+			c.mu.Unlock()
 		}
 	}()
 
@@ -333,6 +333,7 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 		c.jobs[current].UploadElapsedMs = elapsedMs
 		c.jobs[current].AvgSpeed = avgSpeed
 		c.jobs[current].Error = ""
+		c.jobs[current].Note = ""
 		c.jobs[current].Staged = nil
 		clearResume(&c.jobs[current])
 		c.queueRevision++
@@ -366,14 +367,32 @@ func (c *Controller) handleTransferAttemptError(
 	cancelAll bool,
 	jobContextCancelled bool,
 ) bool {
-	_ = diagnostics.Logf(
-		"job_attempt_end id=%s success=false elapsed=%s error_type=%T cancelled=%t outcome_unknown=%t",
-		job.ID,
-		formatElapsed(jobElapsed),
-		err,
-		errors.Is(err, context.Canceled),
-		errors.Is(err, tgtransport.ErrSendOutcomeUnknown),
-	)
+	rpcCode, rpcType := tgtransport.LogErrorFields(err)
+	if rpcCode != 0 {
+		_ = diagnostics.Logf(
+			"job_attempt_end id=%s name=%q success=false elapsed=%s error_type=%T rpc_code=%d rpc_type=%q cancelled=%t outcome_unknown=%t error=%q",
+			job.ID,
+			job.Name,
+			formatElapsed(jobElapsed),
+			err,
+			rpcCode,
+			rpcType,
+			errors.Is(err, context.Canceled),
+			errors.Is(err, tgtransport.ErrSendOutcomeUnknown),
+			diagnostics.SummarizeError(err),
+		)
+	} else {
+		_ = diagnostics.Logf(
+			"job_attempt_end id=%s name=%q success=false elapsed=%s error_type=%T cancelled=%t outcome_unknown=%t error=%q",
+			job.ID,
+			job.Name,
+			formatElapsed(jobElapsed),
+			err,
+			errors.Is(err, context.Canceled),
+			errors.Is(err, tgtransport.ErrSendOutcomeUnknown),
+			diagnostics.SummarizeError(err),
+		)
+	}
 	if errors.Is(err, errQueueJobCancelled) || errors.Is(err, errQueueJobNotRunnable) {
 		c.finishActiveJob(job.ID)
 		return true
@@ -383,6 +402,7 @@ func (c *Controller) handleTransferAttemptError(
 		if current := findJobIndexLocked(c.jobs, job.ID); current >= 0 {
 			c.jobs[current].State = model.JobConfirming
 			c.jobs[current].BytesPerSecond = 0
+			c.jobs[current].Note = ""
 			c.jobs[current].Error = "消息可能已经送达；请先检查频道，再选择“已发送”或“重试”"
 			c.lastError = c.jobs[current].Error
 		}
@@ -430,6 +450,7 @@ func (c *Controller) handleTransferAttemptError(
 				}
 			}
 			c.jobs[current].BytesPerSecond = 0
+			c.jobs[current].Note = ""
 			c.queueRevision++
 			c.notifyLocked()
 		}
@@ -804,6 +825,7 @@ func (c *Controller) failJob(jobID string, err error) error {
 			c.lastError = err.Error()
 		}
 		c.jobs[currentIndex].BytesPerSecond = 0
+		c.jobs[currentIndex].Note = ""
 		c.queueRevision++
 	} else {
 		c.lastError = err.Error()

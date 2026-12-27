@@ -15,6 +15,11 @@ func TestPageIsSelfContained(t *testing.T) {
 	if !strings.Contains(page, "<style>") || !strings.Contains(page, "window.__tvuReceive") {
 		t.Fatal("stylesheet or script was not inlined")
 	}
+	for _, id := range []string{`id="connSave"`, `id="connAlt"`, `id="fClearProxyPass"`} {
+		if !strings.Contains(page, id) {
+			t.Errorf("page missing expected connection control %s", id)
+		}
+	}
 	// An inlined script ends at the first closing tag, wherever it appears.
 	// Two scripts: the small error reporter and the application.
 	if strings.Count(page, "</script>") != 2 {

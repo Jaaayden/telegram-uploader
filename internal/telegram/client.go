@@ -116,6 +116,7 @@ func NewClient(cfg Config, events Events) (*Client, error) {
 	opts := gotdtelegram.Options{
 		SessionStorage: cfg.SessionStorage,
 		Resolver:       resolver,
+		DialTimeout:    15 * time.Second,
 		Middlewares: []gotdtelegram.Middleware{
 			c.flood.middleware(),
 			updateshook.UpdateHook(func(ctx context.Context, u tg.UpdatesClass) error {
@@ -125,6 +126,16 @@ func NewClient(cfg Config, events Events) (*Client, error) {
 		UpdateHandler: gotdtelegram.UpdateHandlerFunc(func(ctx context.Context, u tg.UpdatesClass) error {
 			return handler.Handle(ctx, u)
 		}),
+		OnConnDead: func(ev gotdtelegram.ConnDeadEvent) {
+			if c.events.OnConnectionError == nil || ev.Err == nil {
+				return
+			}
+			// Prefer primary connection errors, while still surfacing pool errors
+			// if that is all we receive during initial negotiation.
+			if ev.Kind == gotdtelegram.ConnKindPrimary || !c.isReady() {
+				c.events.OnConnectionError(ev.Err)
+			}
+		},
 		OnConnectionState: func(state gotdtelegram.ConnectionState) {
 			if c.events.OnConnectionState == nil {
 				return
@@ -156,19 +167,64 @@ func NewClient(cfg Config, events Events) (*Client, error) {
 	return c, nil
 }
 
-func resolverFor(cfg *ProxyConfig) (dcs.Resolver, error) {
-	if cfg == nil || strings.TrimSpace(cfg.Address) == "" {
-		return dcs.Plain(dcs.PlainOptions{}), nil
+// NormalizeSOCKS5Address validates and normalizes a SOCKS5 proxy address to
+// host:port. It accepts optional socks5:// or socks5h:// prefixes and rejects
+// HTTP/HTTPS proxy URLs with a clear error message.
+func NormalizeSOCKS5Address(raw string) (string, error) {
+	address := strings.TrimSpace(raw)
+	if address == "" {
+		return "", errors.New("SOCKS5 代理地址不能为空")
 	}
-	address := strings.TrimSpace(cfg.Address)
-	if _, _, err := net.SplitHostPort(address); err != nil {
-		return nil, fmt.Errorf("SOCKS5 地址必须是 host:port：%w", err)
+	lower := strings.ToLower(address)
+	switch {
+	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
+		return "", errors.New("仅支持 SOCKS5 代理，不支持 HTTP/HTTPS 代理，请填写 host:port")
+	case strings.HasPrefix(lower, "socks5h://"):
+		address = address[len("socks5h://"):]
+	case strings.HasPrefix(lower, "socks5://"):
+		address = address[len("socks5://"):]
+	}
+	address = strings.TrimRight(strings.TrimSpace(address), "/")
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return "", fmt.Errorf("SOCKS5 地址必须是 host:port：%w", err)
+	}
+	if strings.TrimSpace(host) == "" {
+		return "", errors.New("SOCKS5 代理主机不能为空")
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return "", errors.New("SOCKS5 代理端口必须是 1 到 65535 之间的整数")
+	}
+	return net.JoinHostPort(host, portText), nil
+}
+
+// ValidateBotToken checks whether token has a valid Telegram Bot token shape.
+func ValidateBotToken(token string) error {
+	_, err := botIDFromToken(token)
+	return err
+}
+
+func (c *Client) isReady() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.api != nil && c.uploadAPI != nil
+}
+
+func resolverFor(cfg *ProxyConfig) (dcs.Resolver, error) {
+	baseDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	if cfg == nil || strings.TrimSpace(cfg.Address) == "" {
+		return dcs.Plain(dcs.PlainOptions{Dial: baseDialer.DialContext}), nil
+	}
+	address, err := NormalizeSOCKS5Address(cfg.Address)
+	if err != nil {
+		return nil, err
 	}
 	var auth *proxy.Auth
 	if cfg.Username != "" || cfg.Password != "" {
 		auth = &proxy.Auth{User: cfg.Username, Password: cfg.Password}
 	}
-	dialer, err := proxy.SOCKS5("tcp", address, auth, proxy.Direct)
+	dialer, err := proxy.SOCKS5("tcp", address, auth, baseDialer)
 	if err != nil {
 		return nil, fmt.Errorf("创建 SOCKS5 连接失败：%w", err)
 	}

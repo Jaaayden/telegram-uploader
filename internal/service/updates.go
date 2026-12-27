@@ -13,6 +13,7 @@ import (
 
 	coreapp "github.com/Jaaayden/telegram-uploader/internal/app"
 	"github.com/Jaaayden/telegram-uploader/internal/diagnostics"
+	tgtransport "github.com/Jaaayden/telegram-uploader/internal/telegram"
 	"github.com/Jaaayden/telegram-uploader/internal/update"
 )
 
@@ -87,17 +88,19 @@ func (s *Service) httpClient() *http.Client {
 		IdleConnTimeout:       30 * time.Second,
 	}
 	if settings.ProxyEnabled && settings.ProxyAddress != "" {
-		var auth *proxy.Auth
-		if settings.ProxyUsername != "" {
-			auth = &proxy.Auth{User: settings.ProxyUsername, Password: password}
-		}
-		if dialer, err := proxy.SOCKS5("tcp", settings.ProxyAddress, auth, &net.Dialer{Timeout: 15 * time.Second}); err == nil {
-			transport.Proxy = nil
-			if contextDialer, ok := dialer.(proxy.ContextDialer); ok {
-				transport.DialContext = contextDialer.DialContext
-			} else {
-				transport.DialContext = func(_ context.Context, network, address string) (net.Conn, error) {
-					return dialer.Dial(network, address)
+		if address, err := tgtransport.NormalizeSOCKS5Address(settings.ProxyAddress); err == nil {
+			var auth *proxy.Auth
+			if settings.ProxyUsername != "" || password != "" {
+				auth = &proxy.Auth{User: settings.ProxyUsername, Password: password}
+			}
+			if dialer, err := proxy.SOCKS5("tcp", address, auth, &net.Dialer{Timeout: 15 * time.Second}); err == nil {
+				transport.Proxy = nil
+				if contextDialer, ok := dialer.(proxy.ContextDialer); ok {
+					transport.DialContext = contextDialer.DialContext
+				} else {
+					transport.DialContext = func(_ context.Context, network, address string) (net.Conn, error) {
+						return dialer.Dial(network, address)
+					}
 				}
 			}
 		}
@@ -157,7 +160,7 @@ func (s *Service) checkUpdate(manual bool) {
 	announce := false
 	switch {
 	case err != nil:
-		_ = diagnostics.Logf("update_check_failed manual=%t error_type=%T", manual, err)
+		_ = diagnostics.Logf("update_check_failed manual=%t error_type=%T error=%q", manual, err, diagnostics.SummarizeError(err))
 		if manual {
 			s.update.status = "error"
 			s.update.message = err.Error()
@@ -284,7 +287,7 @@ func (s *Service) InstallUpdate() error {
 	// Stop cleanly before the new version starts; it waits for this process.
 	s.Shutdown(false)
 	if err := installed.Relaunch(os.Getpid()); err != nil {
-		_ = diagnostics.Logf("update_relaunch_failed error_type=%T", err)
+		_ = diagnostics.Logf("update_relaunch_failed error_type=%T error=%q", err, diagnostics.SummarizeError(err))
 	}
 	s.host.Quit()
 	return nil

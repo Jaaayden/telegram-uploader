@@ -278,7 +278,7 @@ body.reordering, body.reordering * { cursor: grabbing !important; }
 .row.between { justify-content: space-between; }
 .row.wrap { flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .strong { font-weight: 600; }
-.status-text { color: var(--text-2); font-size: 12px; min-width: 0; }
+.status-text { color: var(--text-2); font-size: 12px; min-width: 0; word-break: break-word; }
 .panel .hint { margin: 6px 0 8px; }
 .segmented { display: flex; gap: 2px; padding: 3px; background: var(--surface-2); border-radius: 9px; }
 .segmented button {

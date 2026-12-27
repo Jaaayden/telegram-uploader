@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
@@ -250,5 +251,122 @@ func TestRetryAndResetDiscardCheckpoint(t *testing.T) {
 	job := controller.Snapshot().Jobs[0]
 	if job.State != model.JobQueued || job.UploadFileID != 0 || job.UploadPartsAt != nil {
 		t.Fatalf("an explicit retry starts over: %+v", job)
+	}
+}
+
+func TestProgressAwareRetryResetsStalledCounterAndPreservesUploadedBytes(t *testing.T) {
+	jobs := resumeTestJobs(t, 1)
+	// Append a valid MP4 "free" box so openVerifiedJob accepts a 10 MiB file
+	// where 512 KiB checkpoint ResumedBytes() values remain meaningful.
+	f, err := os.OpenFile(jobs[0].Path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const extraBoxSize = 10 << 20
+	var header [8]byte
+	binary.BigEndian.PutUint32(header[:4], extraBoxSize)
+	copy(header[4:], "free")
+	if _, err := f.Write(header[:]); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	info0, err := os.Stat(jobs[0].Path)
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Truncate(info0.Size() + extraBoxSize - int64(len(header))); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	info, err := os.Stat(jobs[0].Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs[0].Size = info.Size()
+	jobs[0].ModTime = info.ModTime()
+
+	store := &memoryQueueStore{jobs: jobs, channel: testChannel()}
+	gateway := &fakeGateway{}
+	attempt := 0
+	var observedUploadedDuringWait int64
+	gateway.upload = func(_ context.Context, request tgtransport.UploadRequest, _ func(model.Progress)) (int, error) {
+		attempt++
+		if attempt <= 4 {
+			// Advance UploadParts on every transient failure (> len(uploadRetryDelays)=2).
+			request.OnCheckpoint(checkpointFor(jobs[0], attempt))
+			return 0, tgtransport.ErrUploadData
+		}
+		if err := request.BeforeSend(); err != nil {
+			return 0, err
+		}
+		return 100, nil
+	}
+	controller := newLoadedController(t, store, gateway)
+	controller.uploadRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+	controller.uploadRetryWait = func(_ context.Context, _ time.Duration) error {
+		snap := controller.Snapshot()
+		observedUploadedDuringWait = snap.Jobs[0].Uploaded
+		return nil
+	}
+	if err := controller.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitForSnapshot(t, controller, func(s Snapshot) bool { return !s.Running && s.Jobs[0].State == model.JobSent })
+	if attempt != 5 {
+		t.Fatalf("attempts = %d, want 5 (4 progressing failures + success)", attempt)
+	}
+	wantBytes := int64(4) * (512 << 10)
+	if observedUploadedDuringWait != wantBytes {
+		t.Fatalf("Uploaded during retry wait = %d, want %d (must not drop to 0)", observedUploadedDuringWait, wantBytes)
+	}
+}
+
+func TestStalledRetryFailsAfterRetryLimit(t *testing.T) {
+	jobs := resumeTestJobs(t, 1)
+	store := &memoryQueueStore{jobs: jobs, channel: testChannel()}
+	gateway := &fakeGateway{}
+	attempts := 0
+	gateway.upload = func(_ context.Context, _ tgtransport.UploadRequest, _ func(model.Progress)) (int, error) {
+		attempts++
+		return 0, tgtransport.ErrUploadData
+	}
+	controller := newLoadedController(t, store, gateway)
+	controller.uploadRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+	if err := controller.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitForSnapshot(t, controller, func(s Snapshot) bool { return !s.Running && s.Jobs[0].State == model.JobFailed })
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3 (1 initial + 2 retries)", attempts)
+	}
+}
+
+func TestProgressAwareRetryRespectsTotalSafetyCeiling(t *testing.T) {
+	jobs := resumeTestJobs(t, 1)
+	store := &memoryQueueStore{jobs: jobs, channel: testChannel()}
+	gateway := &fakeGateway{}
+	attempts := 0
+	gateway.upload = func(_ context.Context, request tgtransport.UploadRequest, _ func(model.Progress)) (int, error) {
+		attempts++
+		request.OnCheckpoint(tgtransport.ResumeToken{
+			FileID:   int64(4000 + attempts),
+			Parts:    attempts,
+			PartSize: 1,
+			Size:     jobs[0].Size,
+			At:       time.Now(),
+		})
+		return 0, tgtransport.ErrUploadData
+	}
+	controller := newLoadedController(t, store, gateway)
+	controller.uploadRetryDelays = []time.Duration{time.Nanosecond}
+	controller.uploadRetryWait = func(context.Context, time.Duration) error { return nil }
+	if err := controller.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitForSnapshot(t, controller, func(s Snapshot) bool { return !s.Running && s.Jobs[0].State == model.JobFailed })
+	if attempts != 51 {
+		t.Fatalf("attempts = %d, want 51 (1 initial + safety cap 50 retries)", attempts)
 	}
 }

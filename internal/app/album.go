@@ -11,9 +11,27 @@ import (
 	tgtransport "github.com/Jaaayden/telegram-uploader/internal/telegram"
 )
 
+const stagedMediaLegacyRefreshAge = 30 * time.Minute
+
 type stagedTransfer struct {
 	bytes   int64
 	elapsed time.Duration
+}
+
+// shouldRestageInvalidAlbumMedia decides whether a MEDIA_EMPTY or
+// DOCUMENT_INVALID rejection justifies re-uploading staged album members.
+// Freshly staged videos created with PreserveVideo=true (NosoundVideo=true)
+// must not trigger a pointless identical re-upload loop.
+func shouldRestageInvalidAlbumMedia(members []model.Job, now time.Time) bool {
+	for _, member := range members {
+		if member.Staged == nil || !member.Staged.PreserveVideo || member.Staged.StagedAt == nil {
+			return true
+		}
+		if now.Sub(*member.Staged.StagedAt) >= stagedMediaLegacyRefreshAge {
+			return true
+		}
+	}
+	return false
 }
 
 func albumSendingNote(count int) string {
@@ -153,6 +171,9 @@ func (c *Controller) runSendAlbum(
 		albumCancel()
 
 		if err == nil {
+			for _, id := range batchIDs {
+				delete(restaged, id)
+			}
 			completed := time.Now()
 			share := sendElapsed / time.Duration(len(batchIDs))
 			memberStats := make(map[string]struct {
@@ -253,16 +274,38 @@ func (c *Controller) runSendAlbum(
 			return c.finalizeActiveBatch(batchIDs)
 		}
 
-		_ = diagnostics.Logf(
-			"album_send_end group=%s count=%d success=false elapsed=%s error_type=%T outcome_unknown=%t",
-			groupID,
-			len(batchIDs),
-			formatElapsed(sendElapsed),
-			err,
-			errors.Is(err, tgtransport.ErrSendOutcomeUnknown),
-		)
+		rpcCode, rpcType := tgtransport.LogErrorFields(err)
+		if rpcCode != 0 {
+			_ = diagnostics.Logf(
+				"album_send_end group=%s name=%q count=%d success=false elapsed=%s error_type=%T rpc_code=%d rpc_type=%q outcome_unknown=%t error=%q",
+				groupID,
+				members[0].Name,
+				len(batchIDs),
+				formatElapsed(sendElapsed),
+				err,
+				rpcCode,
+				rpcType,
+				errors.Is(err, tgtransport.ErrSendOutcomeUnknown),
+				diagnostics.SummarizeError(err),
+			)
+		} else {
+			_ = diagnostics.Logf(
+				"album_send_end group=%s name=%q count=%d success=false elapsed=%s error_type=%T outcome_unknown=%t error=%q",
+				groupID,
+				members[0].Name,
+				len(batchIDs),
+				formatElapsed(sendElapsed),
+				err,
+				errors.Is(err, tgtransport.ErrSendOutcomeUnknown),
+				diagnostics.SummarizeError(err),
+			)
+		}
 
 		if errors.Is(err, tgtransport.ErrSendOutcomeUnknown) {
+			for _, id := range batchIDs {
+				delete(restaged, id)
+				delete(stagedMetrics, id)
+			}
 			confirmMsg := "合并消息可能已经送达；请先检查频道，再选择“已送达”或“重新上传”"
 			c.mu.Lock()
 			for _, id := range batchIDs {
@@ -292,7 +335,14 @@ func (c *Controller) runSendAlbum(
 			return false
 		}
 
-		if staleIdx, stale := tgtransport.StaleAlbumMediaIndex(err); stale {
+		staleIdx, staleKind := tgtransport.ClassifyStaleAlbumError(err)
+		allowRestage := staleKind == tgtransport.StaleAlbumFileReference ||
+			(staleKind == tgtransport.StaleAlbumMediaInvalid && shouldRestageInvalidAlbumMedia(members, time.Now()))
+		if allowRestage {
+			reason := "file_reference"
+			if staleKind == tgtransport.StaleAlbumMediaInvalid {
+				reason = "legacy_media_invalid"
+			}
 			expiredIDs := batchIDs
 			if staleIdx >= 0 && staleIdx < len(batchIDs) {
 				expiredIDs = []string{batchIDs[staleIdx]}
@@ -307,8 +357,9 @@ func (c *Controller) runSendAlbum(
 			if !alreadyRestaged && ctx.Err() == nil && !c.cancelAllRequestedLocked() {
 				for _, id := range expiredIDs {
 					restaged[id] = true
+					delete(stagedMetrics, id)
 				}
-				_ = diagnostics.Logf("album_restage group=%s expired=%d", groupID, len(expiredIDs))
+				_ = diagnostics.Logf("album_restage group=%s expired=%d reason=%s", groupID, len(expiredIDs), reason)
 				expiredSet := make(map[string]struct{}, len(expiredIDs))
 				for _, id := range expiredIDs {
 					expiredSet[id] = struct{}{}
@@ -343,6 +394,10 @@ func (c *Controller) runSendAlbum(
 		}
 
 		if errors.Is(err, tgtransport.ErrAlbumRejected) {
+			for _, id := range batchIDs {
+				delete(restaged, id)
+				delete(stagedMetrics, id)
+			}
 			return c.failAlbumBatchAndContinue(batchIDs, err)
 		}
 
@@ -355,12 +410,13 @@ func (c *Controller) runSendAlbum(
 		if !cancelAll && !paused && !hasPending && ctx.Err() == nil && isRetryableUploadError(ctx, err) && retryIndex < len(c.uploadRetryDelays) {
 			delay := c.uploadRetryDelays[retryIndex]
 			_ = diagnostics.Logf(
-				"album_retry_wait group=%s retry=%d max_retries=%d delay_ms=%d error_type=%T",
+				"album_retry_wait group=%s retry=%d max_retries=%d delay_ms=%d error_type=%T error=%q",
 				groupID,
 				retryIndex+1,
 				len(c.uploadRetryDelays),
 				delay.Milliseconds(),
 				err,
+				diagnostics.SummarizeError(err),
 			)
 			waitErr := c.waitBeforeAlbumRetry(ctx, batchIDs, err, delay, retryIndex+1)
 			if waitErr == nil {
@@ -410,6 +466,10 @@ func (c *Controller) runSendAlbum(
 
 		if isRetryableUploadError(ctx, err) && len(c.uploadRetryDelays) > 0 && retryIndex >= len(c.uploadRetryDelays) {
 			err = fmt.Errorf("自动重试 %d 次后仍失败：%w", len(c.uploadRetryDelays), err)
+		}
+		for _, id := range batchIDs {
+			delete(restaged, id)
+			delete(stagedMetrics, id)
 		}
 		return c.failAlbumBatchAndContinue(batchIDs, err)
 	}

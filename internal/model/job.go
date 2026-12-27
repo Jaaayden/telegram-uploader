@@ -93,9 +93,11 @@ const MaxCaptionUTF16 = 1024
 // StagedMedia identifies a document uploaded with messages.uploadMedia: it is
 // on Telegram's servers but no message refers to it yet.
 type StagedMedia struct {
-	DocumentID    int64  `json:"document_id"`
-	AccessHash    int64  `json:"access_hash"`
-	FileReference []byte `json:"file_reference,omitempty"`
+	DocumentID    int64      `json:"document_id"`
+	AccessHash    int64      `json:"access_hash"`
+	FileReference []byte     `json:"file_reference,omitempty"`
+	StagedAt      *time.Time `json:"staged_at,omitempty"`
+	PreserveVideo bool       `json:"preserve_video,omitempty"`
 }
 
 // Progress is emitted by long-running upload and move operations. The UI may

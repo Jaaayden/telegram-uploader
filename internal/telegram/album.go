@@ -113,35 +113,64 @@ func inputDocument(media model.StagedMedia) *tg.InputMediaDocument {
 	}}
 }
 
-// StaleAlbumMediaIndex reports whether err is an ErrAlbumRejected caused by an
-// expired or invalid staged media reference. When Telegram identifies which
-// item in the MultiMedia array failed (FILE_REFERENCE_<n>_EXPIRED / INVALID),
-// it returns that zero-based index and true; when the whole album must be
-// re-staged, it returns -1 and true.
-func StaleAlbumMediaIndex(err error) (int, bool) {
+// StaleAlbumMediaKind classifies why a staged album submission was rejected
+// for media/file-reference reasons.
+type StaleAlbumMediaKind int
+
+const (
+	StaleAlbumNone StaleAlbumMediaKind = iota
+	StaleAlbumFileReference
+	StaleAlbumMediaInvalid
+)
+
+// ClassifyStaleAlbumError reports whether err is an ErrAlbumRejected caused by
+// a stale file reference or invalid staged media. When Telegram identifies a
+// specific item (FILE_REFERENCE_<n>_EXPIRED / INVALID / EMPTY), it returns that
+// zero-based index; otherwise it returns -1.
+func ClassifyStaleAlbumError(err error) (int, StaleAlbumMediaKind) {
 	if !errors.Is(err, ErrAlbumRejected) {
-		return -1, false
+		return -1, StaleAlbumNone
 	}
 	rpcErr, ok := tgerr.As(err)
 	if !ok {
-		return -1, false
+		return -1, StaleAlbumNone
 	}
 	for _, candidate := range []string{rpcErr.Message, rpcErr.Type} {
 		switch candidate {
-		case "FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID", "MEDIA_EMPTY", "DOCUMENT_INVALID":
-			return -1, true
+		case "FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID", "FILE_REFERENCE_EMPTY":
+			return -1, StaleAlbumFileReference
+		case "MEDIA_EMPTY", "DOCUMENT_INVALID":
+			return -1, StaleAlbumMediaInvalid
 		}
 		if rest, ok := strings.CutPrefix(candidate, "FILE_REFERENCE_"); ok {
-			for _, suffix := range []string{"_EXPIRED", "_INVALID"} {
+			for _, suffix := range []string{"_EXPIRED", "_INVALID", "_EMPTY"} {
 				if numText, hasSuffix := strings.CutSuffix(rest, suffix); hasSuffix && numText != "" {
 					if idx, convErr := strconv.Atoi(numText); convErr == nil && idx >= 0 {
-						return idx, true
+						return idx, StaleAlbumFileReference
 					}
 				}
 			}
 		}
 	}
-	return -1, false
+	return -1, StaleAlbumNone
+}
+
+// LogErrorFields extracts Telegram RPC error metadata when available.
+func LogErrorFields(err error) (rpcCode int, rpcType string) {
+	if rpcErr, ok := tgerr.As(err); ok {
+		return rpcErr.Code, rpcErr.Type
+	}
+	return 0, ""
+}
+
+// StaleAlbumMediaIndex reports whether err is an ErrAlbumRejected caused by an
+// expired or invalid staged media reference. When Telegram identifies which
+// item in the MultiMedia array failed (FILE_REFERENCE_<n>_EXPIRED / INVALID /
+// EMPTY), it returns that zero-based index and true; when the whole album must
+// be re-staged, it returns -1 and true.
+func StaleAlbumMediaIndex(err error) (int, bool) {
+	idx, kind := ClassifyStaleAlbumError(err)
+	return idx, kind != StaleAlbumNone
 }
 
 // albumMessageIDs maps Telegram's random_id → message ID updates back onto

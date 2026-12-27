@@ -193,6 +193,7 @@ func (c *Controller) Skip(id string) error {
 		before := c.jobs[index]
 		c.jobs[index].State = model.JobSkipped
 		c.jobs[index].Error = ""
+		c.jobs[index].Note = ""
 		c.jobs[index].Staged = nil
 		c.queueRevision++
 		revision := c.queueRevision
@@ -218,6 +219,7 @@ func (c *Controller) MarkSent(id string) error {
 		c.jobs[index].Uploaded = c.jobs[index].Size
 		c.jobs[index].CompletedAt = &now
 		c.jobs[index].Error = ""
+		c.jobs[index].Note = ""
 		c.jobs[index].Staged = nil
 		c.queueRevision++
 		revision := c.queueRevision

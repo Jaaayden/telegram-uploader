@@ -645,6 +645,10 @@ func cloneStagedMedia(staged *model.StagedMedia) *model.StagedMedia {
 	if staged.FileReference != nil {
 		copyStaged.FileReference = append([]byte(nil), staged.FileReference...)
 	}
+	if staged.StagedAt != nil {
+		stagedAt := *staged.StagedAt
+		copyStaged.StagedAt = &stagedAt
+	}
 	return &copyStaged
 }
 
@@ -811,6 +815,7 @@ func resetPendingJobProgress(job *model.Job) {
 	job.ChannelID = 0
 	job.Metadata = model.VideoMetadata{}
 	job.Error = ""
+	job.Note = ""
 	job.StartedAt = nil
 	job.CompletedAt = nil
 	job.UploadElapsedMs = 0

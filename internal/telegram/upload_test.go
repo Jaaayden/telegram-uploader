@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/Jaaayden/telegram-uploader/internal/model"
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/telegram/message"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
 )
@@ -377,5 +379,66 @@ func TestUploadProgressReporterFirstSampleUsesAverageSinceStart(t *testing.T) {
 	reporter.mu.Unlock()
 	if speed != 2_000_000 {
 		t.Fatalf("speed = %v, want 2000000", speed)
+	}
+}
+
+type captureUploadMediaInvoker struct {
+	req *tg.MessagesUploadMediaRequest
+}
+
+func (i *captureUploadMediaInvoker) Invoke(_ context.Context, input bin.Encoder, output bin.Decoder) error {
+	req, ok := input.(*tg.MessagesUploadMediaRequest)
+	if !ok {
+		return errors.New("unexpected request type")
+	}
+	i.req = req
+	if res, ok := output.(*tg.MessageMediaBox); ok {
+		res.MessageMedia = &tg.MessageMediaDocument{
+			Document: &tg.Document{ID: 1, AccessHash: 2},
+		}
+	}
+	return nil
+}
+
+func TestBuildUploadedVideoMediaSetsNosoundVideo(t *testing.T) {
+	invoker := &captureUploadMediaInvoker{}
+	api := tg.NewClient(invoker)
+	video := buildUploadedVideoMedia(&tg.InputFile{ID: 99, Parts: 1, Name: "clip.mp4"}, UploadRequest{
+		Name:    "clip.mp4",
+		Caption: "hello",
+		Metadata: model.VideoMetadata{
+			DurationSeconds:   12,
+			Width:             720,
+			Height:            1280,
+			SupportsStreaming: true,
+		},
+	})
+	if _, err := message.NewSender(api).To(&tg.InputPeerSelf{}).UploadMedia(context.Background(), video); err != nil {
+		t.Fatalf("UploadMedia() error = %v", err)
+	}
+	if invoker.req == nil {
+		t.Fatal("MessagesUploadMediaRequest was not sent")
+	}
+	doc, ok := invoker.req.Media.(*tg.InputMediaUploadedDocument)
+	if !ok {
+		t.Fatalf("media = %T, want *tg.InputMediaUploadedDocument", invoker.req.Media)
+	}
+	if !doc.NosoundVideo {
+		t.Fatal("InputMediaUploadedDocument.NosoundVideo = false, want true")
+	}
+	if doc.MimeType != "video/mp4" {
+		t.Fatalf("MimeType = %q, want video/mp4", doc.MimeType)
+	}
+	var gotVideo *tg.DocumentAttributeVideo
+	for _, attr := range doc.Attributes {
+		if v, ok := attr.(*tg.DocumentAttributeVideo); ok {
+			gotVideo = v
+		}
+	}
+	if gotVideo == nil {
+		t.Fatal("missing DocumentAttributeVideo")
+	}
+	if gotVideo.Duration != 12 || gotVideo.W != 720 || gotVideo.H != 1280 || !gotVideo.SupportsStreaming {
+		t.Fatalf("unexpected DocumentAttributeVideo: %+v", gotVideo)
 	}
 }

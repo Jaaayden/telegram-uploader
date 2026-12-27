@@ -59,6 +59,8 @@ func (s *Service) connectionViewLocked() ConnectionView {
 		view.Bot = s.identity.Username
 		view.MaxBytes = s.identity.MaxUploadBytes
 		view.MaxExact = s.identity.MaxUploadExact
+	case s.disconnectRequested:
+		view.Status = "disconnected"
 	case s.connecting:
 		view.Status = "connecting"
 	case s.configErr != nil:
@@ -66,7 +68,11 @@ func (s *Service) connectionViewLocked() ConnectionView {
 		view.Message = s.configErr.Error()
 	case s.retryTimer != nil:
 		view.Status = "retrying"
-		view.Message = "Telegram 暂时连不上，会自动重试"
+		if s.lastRetryMsg != "" {
+			view.Message = s.lastRetryMsg
+		} else {
+			view.Message = "Telegram 暂时连不上，会自动重试"
+		}
 		view.RetryAt = s.retryAt.UnixMilli()
 	case !configured && s.applied == nil:
 		view.Status = "unconfigured"
@@ -159,8 +165,15 @@ func (s *Service) SaveConnection(input ConnectionInput) error {
 	if request.apiHash == "" || request.botToken == "" {
 		return errors.New("API Hash 和 Bot Token 不能为空")
 	}
-	if request.proxyEnabled && request.proxyAddress == "" {
-		return errors.New("已启用 SOCKS5 代理，但代理地址为空")
+	if err := tgtransport.ValidateBotToken(request.botToken); err != nil {
+		return err
+	}
+	if request.proxyEnabled {
+		normalized, err := tgtransport.NormalizeSOCKS5Address(request.proxyAddress)
+		if err != nil {
+			return err
+		}
+		request.proxyAddress = normalized
 	}
 
 	if err := s.updateSettings(func(settings *coreapp.Settings) {
@@ -200,8 +213,13 @@ func (s *Service) SaveConnection(input ConnectionInput) error {
 	s.cached = cachedSecrets{apiHash: request.apiHash, botToken: request.botToken, proxyPassword: request.proxyPassword}
 	s.credentialErr = nil
 	s.configErr = nil
+	s.lastConnErr = nil
+	s.timeoutErr = nil
+	s.lastRetryMsg = ""
+	s.disconnectRequested = false
 	s.applied = &request
 	s.resetRetryLocked()
+	s.stopDisconnectTimerLocked()
 	if s.client != nil {
 		// Replace the running client: its Run loop starts the pending request
 		// once the old connection has fully stopped.
@@ -224,14 +242,42 @@ func (s *Service) SaveConnection(input ConnectionInput) error {
 	return nil
 }
 
-// Reconnect retries with the stored configuration after a failure.
-func (s *Service) Reconnect() error {
+// Disconnect cancels any in-flight or active connection attempt and stops
+// automatic retries until the user reconnects or saves settings again.
+func (s *Service) Disconnect() error {
+	if s.controller.Snapshot().Running {
+		return errors.New("上传进行中不能断开 Telegram 连接")
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return nil
 	}
-	if s.client != nil || s.connecting {
+	s.disconnectRequested = true
+	s.pending = nil
+	s.connecting = false
+	s.connected = false
+	s.configErr = nil
+	s.lastConnErr = nil
+	s.timeoutErr = nil
+	s.lastRetryMsg = ""
+	s.identity = tgtransport.Identity{}
+	s.resetRetryLocked()
+	s.stopDisconnectTimerLocked()
+	cancel := s.clientCancel
+	s.mu.Unlock()
+	s.controller.SetGateway(nil)
+	if cancel != nil {
+		cancel()
+	}
+	s.invalidate()
+	return nil
+}
+
+// Reconnect retries with the stored configuration after a failure.
+func (s *Service) Reconnect() error {
+	s.mu.Lock()
+	if s.closed {
 		s.mu.Unlock()
 		return nil
 	}
@@ -243,8 +289,35 @@ func (s *Service) Reconnect() error {
 		s.mu.Unlock()
 		return errors.New("请先填写并保存 Telegram 凭据")
 	}
+	if s.connecting && !s.disconnectRequested {
+		s.mu.Unlock()
+		return nil
+	}
+	s.disconnectRequested = false
 	s.configErr = nil
+	s.lastConnErr = nil
+	s.timeoutErr = nil
+	s.lastRetryMsg = ""
 	s.resetRetryLocked()
+	s.stopDisconnectTimerLocked()
+	if s.client != nil {
+		// An earlier client is still unwinding (for example right after
+		// Disconnect). Queue this request so runClient launches it immediately
+		// when the old client finishes shutting down.
+		pending := request
+		s.pending = &pending
+		s.connecting = true
+		s.connected = false
+		s.identity = tgtransport.Identity{}
+		cancel := s.clientCancel
+		s.mu.Unlock()
+		s.controller.SetGateway(nil)
+		if cancel != nil {
+			cancel()
+		}
+		s.invalidate()
+		return nil
+	}
 	s.startAttemptLocked(request, false)
 	s.mu.Unlock()
 	s.invalidate()
@@ -261,6 +334,11 @@ func (s *Service) startAttemptLocked(request connectionRequest, automatic bool) 
 	s.generation++
 	generation := s.generation
 	s.stopRetryTimerLocked()
+	s.stopDisconnectTimerLocked()
+	s.attemptAuto = automatic
+	s.disconnectRequested = false
+	s.lastConnErr = nil
+	s.timeoutErr = nil
 	if s.applied == nil {
 		applied := request
 		s.applied = &applied
@@ -281,6 +359,7 @@ func (s *Service) startAttemptLocked(request connectionRequest, automatic bool) 
 		SessionStorage:    s.sessionStorage(),
 	}, tgtransport.Events{
 		OnConnectionState: func(state tgtransport.ConnectionState) { s.handleConnectionState(generation, state) },
+		OnConnectionError: func(err error) { s.handleConnectionError(generation, err) },
 		OnFloodWait:       func(wait time.Duration) { s.handleFloodWait(generation, wait) },
 	})
 	if err != nil {
@@ -288,7 +367,7 @@ func (s *Service) startAttemptLocked(request connectionRequest, automatic bool) 
 		s.connecting = false
 		s.connected = false
 		s.configErr = err
-		_ = diagnostics.Logf("telegram_connect_failed generation=%d error_type=%T", generation, err)
+		_ = diagnostics.Logf("telegram_connect_failed generation=%d error_type=%T error=%q", generation, err, diagnostics.SummarizeError(err))
 		return
 	}
 	ctx, cancel := context.WithCancel(s.rootCtx)
@@ -318,20 +397,111 @@ func (s *Service) isCurrentLocked(client Client, generation uint64) bool {
 	return !s.closed && s.client == client && s.generation == generation && s.pending == nil
 }
 
-func (s *Service) handleConnectionState(generation uint64, state tgtransport.ConnectionState) {
-	_ = diagnostics.Logf("telegram_connection_state generation=%d state=%s", generation, state)
+func (s *Service) handleConnectionError(generation uint64, err error) {
+	if err == nil {
+		return
+	}
 	s.mu.Lock()
-	if s.closed || s.generation != generation || s.client == nil || s.pending != nil {
+	if !s.closed && s.generation == generation {
+		s.lastConnErr = err
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) formatConnectTimeoutErrorLocked(afterDrop bool) error {
+	base := "连接 Telegram 超时"
+	if afterDrop {
+		base = "Telegram 连接中断后重连超时"
+	}
+	if s.applied != nil && s.applied.proxyEnabled {
+		base += "，请检查 SOCKS5 代理设置或网络"
+	} else {
+		base += "，请检查网络或配置 SOCKS5 代理"
+	}
+	if s.lastConnErr != nil {
+		return fmt.Errorf("%s：%s", base, diagnostics.SummarizeError(s.lastConnErr))
+	}
+	return errors.New(base)
+}
+
+func (s *Service) failConnectTimeout(client Client, generation uint64, afterDrop bool) {
+	s.mu.Lock()
+	if !s.isCurrentLocked(client, generation) || s.disconnectRequested || s.timeoutErr != nil {
 		s.mu.Unlock()
+		return
+	}
+	if afterDrop && s.connected {
+		s.mu.Unlock()
+		return
+	}
+	timeoutErr := s.formatConnectTimeoutErrorLocked(afterDrop)
+	s.timeoutErr = timeoutErr
+	if afterDrop {
+		// A dropped live session always backs off and retries automatically.
+		s.attemptAuto = true
+	}
+	cancel := s.clientCancel
+	s.mu.Unlock()
+	_ = diagnostics.Logf("telegram_connect_timeout generation=%d after_drop=%t error=%q", generation, afterDrop, diagnostics.SummarizeError(timeoutErr))
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Service) stopDisconnectTimerLocked() {
+	if s.disconnectTimer != nil {
+		s.disconnectTimer.Stop()
+		s.disconnectTimer = nil
+	}
+}
+
+func (s *Service) handleConnectionState(generation uint64, state tgtransport.ConnectionState) {
+	now := time.Now()
+	logState := false
+	suppressed := 0
+	s.mu.Lock()
+	if s.lastLogConnGen != generation || state == tgtransport.StateReady || now.Sub(s.lastLogConnAt) >= connStateLogInterval {
+		logState = true
+		if s.lastLogConnGen == generation {
+			suppressed = s.suppressedConnLogs
+		}
+		s.lastLogConnGen = generation
+		s.lastLogConnAt = now
+		s.suppressedConnLogs = 0
+	} else {
+		s.suppressedConnLogs++
+	}
+	if s.closed || s.generation != generation || s.client == nil || s.pending != nil || s.disconnectRequested {
+		s.mu.Unlock()
+		if logState {
+			s.logConnectionState(generation, state, suppressed)
+		}
 		return
 	}
 	ready := false
 	switch state {
 	case tgtransport.StateConnecting, tgtransport.StateDisconnected:
-		// gotd reconnects by itself; show it as connecting until it is back.
+		// gotd reconnects by itself; show it as connecting until it is back,
+		// bounded by connectTimeout so bad networks back off cleanly.
 		s.connected = false
 		s.connecting = true
+		if state == tgtransport.StateDisconnected && s.identity.Username != "" && s.disconnectTimer == nil {
+			client := s.client
+			var timer *time.Timer
+			timer = time.AfterFunc(s.connectTimeout, func() {
+				s.mu.Lock()
+				if s.disconnectTimer == timer {
+					s.disconnectTimer = nil
+				}
+				s.mu.Unlock()
+				s.failConnectTimeout(client, generation, true)
+			})
+			s.disconnectTimer = timer
+		}
 	case tgtransport.StateReady:
+		s.stopDisconnectTimerLocked()
+		s.lastConnErr = nil
+		s.lastRetryMsg = ""
 		if s.identity.Username != "" {
 			s.connected = true
 			s.connecting = false
@@ -340,10 +510,21 @@ func (s *Service) handleConnectionState(generation uint64, state tgtransport.Con
 		}
 	}
 	s.mu.Unlock()
+	if logState {
+		s.logConnectionState(generation, state, suppressed)
+	}
 	s.invalidate()
 	if ready {
 		s.scheduler.RetryDue()
 	}
+}
+
+func (s *Service) logConnectionState(generation uint64, state tgtransport.ConnectionState, suppressed int) {
+	if suppressed > 0 {
+		_ = diagnostics.Logf("telegram_connection_state generation=%d state=%s suppressed=%d", generation, state, suppressed)
+		return
+	}
+	_ = diagnostics.Logf("telegram_connection_state generation=%d state=%s", generation, state)
 }
 
 func (s *Service) handleFloodWait(generation uint64, wait time.Duration) {
@@ -381,16 +562,22 @@ func (s *Service) runClient(client Client, ctx context.Context, generation uint6
 	s.client = nil
 	s.connected = false
 	s.identity = tgtransport.Identity{}
+	s.stopDisconnectTimerLocked()
+	timeoutErr := s.timeoutErr
+	s.timeoutErr = nil
+	automatic := s.attemptAuto
+	disconnectRequested := s.disconnectRequested
+	s.disconnectRequested = false
 	pending := s.pending
 	s.pending = nil
 	closed := s.closed
 	// The controller's retry loop must never reuse a finished one-shot client.
 	s.controller.SetGateway(nil)
 
-	retryable := shouldRetryConnection(err, ctx.Err(), closed)
+	retryable := timeoutErr == nil && !disconnectRequested && shouldRetryConnection(err, ctx.Err(), closed)
 	_ = diagnostics.Logf(
-		"telegram_client_stopped generation=%d retryable=%t context_cancelled=%t replaced=%t error_type=%T",
-		generation, retryable, ctx.Err() != nil, pending != nil, err,
+		"telegram_client_stopped generation=%d retryable=%t timeout=%t disconnected=%t context_cancelled=%t replaced=%t error_type=%T error=%q",
+		generation, retryable, timeoutErr != nil, disconnectRequested, ctx.Err() != nil, pending != nil, err, diagnostics.SummarizeError(err),
 	)
 	var failure error
 	switch {
@@ -398,17 +585,40 @@ func (s *Service) runClient(client Client, ctx context.Context, generation uint6
 		s.connecting = false
 	case pending != nil:
 		s.startAttemptLocked(*pending, false)
+	case disconnectRequested:
+		s.connecting = false
+		s.lastRetryMsg = ""
+		s.resetRetryLocked()
+	case timeoutErr != nil:
+		s.connecting = false
+		if automatic {
+			s.configErr = nil
+			s.lastRetryMsg = timeoutErr.Error()
+			s.scheduleRetryLocked()
+		} else {
+			s.configErr = timeoutErr
+			s.lastRetryMsg = ""
+			s.resetRetryLocked()
+			failure = timeoutErr
+		}
 	case retryable:
 		s.connecting = false
 		s.configErr = nil
+		if err != nil {
+			s.lastRetryMsg = "Telegram 暂时连不上，会自动重试：" + diagnostics.SummarizeError(err)
+		} else {
+			s.lastRetryMsg = "Telegram 暂时连不上，会自动重试"
+		}
 		s.scheduleRetryLocked()
 	case err != nil && !errors.Is(err, context.Canceled):
 		s.connecting = false
 		s.configErr = err
+		s.lastRetryMsg = ""
 		s.resetRetryLocked()
 		failure = err
 	default:
 		s.connecting = false
+		s.lastRetryMsg = ""
 		s.resetRetryLocked()
 	}
 	s.mu.Unlock()
@@ -419,19 +629,28 @@ func (s *Service) runClient(client Client, ctx context.Context, generation uint6
 }
 
 func (s *Service) waitClientReady(client Client, ctx context.Context, generation uint64) {
-	identity, err := client.WaitReady(ctx)
+	readyCtx, cancel := context.WithTimeout(ctx, s.connectTimeout)
+	defer cancel()
+	identity, err := client.WaitReady(readyCtx)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			s.failConnectTimeout(client, generation, false)
+		}
 		// runClient owns cleanup and retry scheduling.
 		return
 	}
 	s.mu.Lock()
-	if !s.isCurrentLocked(client, generation) {
+	if !s.isCurrentLocked(client, generation) || s.disconnectRequested {
 		s.mu.Unlock()
 		return
 	}
 	s.connecting = false
 	s.connected = true
 	s.configErr = nil
+	s.lastConnErr = nil
+	s.timeoutErr = nil
+	s.lastRetryMsg = ""
+	s.stopDisconnectTimerLocked()
 	s.identity = identity
 	s.resetRetryLocked()
 	hasJobs := len(s.snapshot.Jobs) > 0

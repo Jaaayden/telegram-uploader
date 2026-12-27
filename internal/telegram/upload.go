@@ -15,6 +15,7 @@ import (
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
 
+	"github.com/Jaaayden/telegram-uploader/internal/diagnostics"
 	"github.com/Jaaayden/telegram-uploader/internal/model"
 )
 
@@ -281,10 +282,19 @@ func stagedFromMedia(media tg.MessageMediaClass) (model.StagedMedia, error) {
 	if !ok {
 		return model.StagedMedia{}, errors.New("Telegram 没有返回上传后的视频文件")
 	}
+	for _, attr := range document.Attributes {
+		if _, isAnimated := attr.(*tg.DocumentAttributeAnimated); isAnimated {
+			_ = diagnostics.Logf("staged_media_animated document_id=%d mime=%q size=%d", document.ID, document.MimeType, document.Size)
+			break
+		}
+	}
+	stagedAt := time.Now().UTC()
 	return model.StagedMedia{
 		DocumentID:    document.ID,
 		AccessHash:    document.AccessHash,
 		FileReference: append([]byte(nil), document.FileReference...),
+		StagedAt:      &stagedAt,
+		PreserveVideo: true,
 	}, nil
 }
 
@@ -449,15 +459,7 @@ func (c *Client) withUploadedVideo(ctx context.Context, request UploadRequest, o
 		return err
 	}
 
-	document := message.UploadedDocument(inputFile, styling.Plain(request.Caption)).
-		Filename(request.Name).
-		MIME("video/mp4")
-	video := document.Video().
-		Duration(time.Duration(request.Metadata.DurationSeconds)*time.Second).
-		Resolution(request.Metadata.Width, request.Metadata.Height)
-	if request.Metadata.SupportsStreaming {
-		video.SupportsStreaming()
-	}
+	video := buildUploadedVideoMedia(inputFile, request)
 	return finish(&uploadedVideo{
 		ctx:     requestCtx,
 		api:     api,
@@ -466,6 +468,24 @@ func (c *Client) withUploadedVideo(ctx context.Context, request UploadRequest, o
 		media:   video,
 		repair:  repair,
 	})
+}
+
+func buildUploadedVideoMedia(inputFile tg.InputFileClass, request UploadRequest) *message.VideoDocumentBuilder {
+	// Match TDLib (VideosManager.cpp) and Telegram Desktop (api_media.cpp):
+	// setting NosoundVideo(true) keeps Telegram from converting short silent
+	// MP4 clips into animated GIF documents during messages.uploadMedia, which
+	// would subsequently fail messages.sendMultiMedia with 400 MEDIA_EMPTY.
+	document := message.UploadedDocument(inputFile, styling.Plain(request.Caption)).
+		Filename(request.Name).
+		MIME("video/mp4").
+		NosoundVideo(true)
+	video := document.Video().
+		Duration(time.Duration(request.Metadata.DurationSeconds)*time.Second).
+		Resolution(request.Metadata.Width, request.Metadata.Height)
+	if request.Metadata.SupportsStreaming {
+		video.SupportsStreaming()
+	}
+	return video
 }
 
 // uploadFileData transfers the file parts. With a rate limiter configured the

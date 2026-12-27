@@ -28,6 +28,7 @@ type fakeClient struct {
 	ready   chan struct{}
 	fail    chan error
 	binding chan tgtransport.BindingEvent
+	onRun   func()
 	upload  func(context.Context, tgtransport.UploadRequest, func(model.Progress)) (int, error)
 
 	mu          sync.Mutex
@@ -44,6 +45,9 @@ func newFakeClient(config tgtransport.Config) *fakeClient {
 }
 
 func (c *fakeClient) Run(ctx context.Context) error {
+	if c.onRun != nil {
+		c.onRun()
+	}
 	select {
 	case err := <-c.fail:
 		return err
@@ -1351,5 +1355,231 @@ func TestLogsAndFlexibleMoveRPC(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(logDir, "app.log")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("app.log still exists after clearLogs: err=%v", err)
+	}
+}
+
+func TestConnectionTimeoutManualAndAutomatic(t *testing.T) {
+	t.Run("manual save timeout reports error with last transport error", func(t *testing.T) {
+		root := t.TempDir()
+		paths := coreapp.Paths{
+			Root:     root,
+			Settings: filepath.Join(root, "settings.json"),
+			Queue:    filepath.Join(root, "queue.json"),
+			Session:  filepath.Join(root, "session.enc"),
+		}
+		controller := coreapp.NewController(queue.NewStore(paths.Queue), mover.New())
+		if err := controller.Load(); err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		var events []emitted
+		svc, err := New(Options{
+			Controller:     controller,
+			Paths:          paths,
+			Secrets:        demo.NewSecrets(),
+			Host:           &fakeHost{},
+			ConnectTimeout: 100 * time.Millisecond,
+			NewClient: func(config tgtransport.Config, ev tgtransport.Events) (Client, error) {
+				client := newFakeClient(config)
+				client.onRun = func() {
+					if ev.OnConnectionError != nil {
+						ev.OnConnectionError(errors.New("socks5 connect refused"))
+					}
+				}
+				return client, nil
+			},
+			PreventSleep: func() (platform.SleepGuard, error) { return noSleep{}, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer svc.Shutdown(true)
+		svc.SetEmitter(func(name string, payload any) {
+			mu.Lock()
+			events = append(events, emitted{name, payload})
+			mu.Unlock()
+		})
+
+		if err := svc.SaveConnection(ConnectionInput{
+			APIID:        42,
+			ProxyEnabled: true,
+			ProxyAddress: "127.0.0.1:1080",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if svc.State().Connection.Status == "error" {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		conn := svc.State().Connection
+		if conn.Status != "error" {
+			t.Fatalf("status = %q, want error", conn.Status)
+		}
+		if !contains(conn.Message, "连接 Telegram 超时") || !contains(conn.Message, "socks5 connect refused") {
+			t.Fatalf("unexpected timeout message: %q", conn.Message)
+		}
+		mu.Lock()
+		sawToast := false
+		for _, ev := range events {
+			if ev.name == "toast" {
+				sawToast = true
+			}
+		}
+		mu.Unlock()
+		if !sawToast {
+			t.Fatal("expected an error toast on manual connection timeout")
+		}
+	})
+
+	t.Run("automatic startup timeout schedules retry with message", func(t *testing.T) {
+		root := t.TempDir()
+		paths := coreapp.Paths{
+			Root:     root,
+			Settings: filepath.Join(root, "settings.json"),
+			Queue:    filepath.Join(root, "queue.json"),
+			Session:  filepath.Join(root, "session.enc"),
+		}
+		controller := coreapp.NewController(queue.NewStore(paths.Queue), mover.New())
+		if err := controller.Load(); err != nil {
+			t.Fatal(err)
+		}
+		svc, err := New(Options{
+			Controller:     controller,
+			Paths:          paths,
+			Secrets:        demo.NewSecrets(),
+			Host:           &fakeHost{},
+			ConnectTimeout: 60 * time.Millisecond,
+			NewClient: func(config tgtransport.Config, _ tgtransport.Events) (Client, error) {
+				return newFakeClient(config), nil
+			},
+			PreventSleep: func() (platform.SleepGuard, error) { return noSleep{}, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer svc.Shutdown(true)
+		if err := svc.updateSettings(func(settings *coreapp.Settings) { settings.APIID = 42 }); err != nil {
+			t.Fatal(err)
+		}
+		svc.Start()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if svc.State().Connection.Status == "retrying" {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		conn := svc.State().Connection
+		if conn.Status != "retrying" || conn.RetryAt == 0 || !contains(conn.Message, "连接 Telegram 超时") {
+			t.Fatalf("unexpected retrying view: %+v", conn)
+		}
+	})
+}
+
+func TestSaveConnectionAndDisconnectWhileConnecting(t *testing.T) {
+	h := newHarness(t, nil)
+	h.saveCredentials(42)
+	h.service.Start()
+	first := h.client(0)
+	h.eventually("connecting", func() bool { return h.status() == "connecting" })
+
+	// Replacing proxy while connecting immediately cancels first client and applies new settings.
+	if err := h.service.SaveConnection(ConnectionInput{
+		APIID:        42,
+		ProxyEnabled: true,
+		ProxyAddress: "socks5://127.0.0.1:7890/",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	second := h.client(1)
+	if second == first || second.config.Proxy == nil || second.config.Proxy.Address != "127.0.0.1:7890" {
+		t.Fatalf("replacement client proxy mismatch: %+v", second.config.Proxy)
+	}
+
+	// Disconnect cancels the hung connecting attempt cleanly.
+	if _, err := h.call("disconnect", nil); err != nil {
+		t.Fatalf("disconnect error = %v", err)
+	}
+	h.eventually("disconnected", func() bool { return h.status() == "disconnected" })
+
+	// Reconnect starts a fresh attempt and connects.
+	if _, err := h.call("reconnect", nil); err != nil {
+		t.Fatalf("reconnect error = %v", err)
+	}
+	third := h.client(2)
+	close(third.ready)
+	h.eventually("connected after reconnect", func() bool { return h.status() == "connected" })
+}
+
+func TestSaveConnectionValidationAndProxyPasswordClear(t *testing.T) {
+	h := newHarness(t, nil)
+	badToken := "not-a-valid-token"
+	if err := h.service.SaveConnection(ConnectionInput{APIID: 42, BotToken: &badToken}); err == nil {
+		t.Fatal("invalid bot token must be rejected")
+	}
+	if err := h.service.SaveConnection(ConnectionInput{APIID: 42, ProxyEnabled: true, ProxyAddress: "http://127.0.0.1:7890"}); err == nil {
+		t.Fatal("http proxy URL must be rejected")
+	}
+	// Disabling proxy must succeed even when proxyAddress is empty/invalid.
+	pass := "secret-pass"
+	if err := h.service.SaveConnection(ConnectionInput{
+		APIID:         42,
+		ProxyEnabled:  true,
+		ProxyAddress:  "127.0.0.1:1080",
+		ProxyUsername: "u",
+		ProxyPassword: &pass,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !h.service.State().Settings.HasProxyPassword {
+		t.Fatal("expected HasProxyPassword = true")
+	}
+	c0 := h.client(0)
+	close(c0.ready)
+	h.eventually("connected", func() bool { return h.status() == "connected" })
+
+	empty := ""
+	if err := h.service.SaveConnection(ConnectionInput{
+		APIID:         42,
+		ProxyEnabled:  false,
+		ProxyAddress:  "bad-old-address",
+		ProxyPassword: &empty,
+	}); err != nil {
+		t.Fatalf("disabling proxy and clearing password should succeed, got %v", err)
+	}
+	if h.service.State().Settings.HasProxyPassword {
+		t.Fatal("expected HasProxyPassword = false after clearing")
+	}
+	if h.service.State().Settings.ProxyEnabled {
+		t.Fatal("expected ProxyEnabled = false")
+	}
+}
+
+func TestParseDiskLogMessageAlbumAndAttemptErrors(t *testing.T) {
+	ts := "2026-12-27T16:18:15Z"
+	if _, ok := parseDiskLogMessage(ts, `album_send_end group=g1 name="a.mp4" count=10 success=true elapsed=1s`); ok {
+		t.Fatal("successful album_send_end must not emit error entry")
+	}
+	entry, ok := parseDiskLogMessage(ts, `album_send_end group=g1 name="a.mp4" count=10 success=false elapsed=1.2s rpc_code=400 rpc_type="MEDIA_EMPTY" outcome_unknown=false error="rpcDoRequest: 400 MEDIA_EMPTY"`)
+	if !ok || entry.Kind != "error" || entry.Name != "a.mp4" || !contains(entry.Summary, "MEDIA_EMPTY") {
+		t.Fatalf("unexpected album_send_end entry: ok=%t entry=%+v", ok, entry)
+	}
+	unknown, ok := parseDiskLogMessage(ts, `album_send_end group=g2 name="b.mp4" count=3 success=false elapsed=2s outcome_unknown=true error="timeout"`)
+	if !ok || unknown.Kind != "warn" || unknown.Name != "b.mp4" || !contains(unknown.Summary, "不确定") {
+		t.Fatalf("unexpected unknown album_send_end entry: ok=%t entry=%+v", ok, unknown)
+	}
+	attempt, ok := parseDiskLogMessage(ts, `job_attempt_end id=j1 name="clip.mp4" success=false elapsed=5s error_type=*errors.errorString cancelled=false outcome_unknown=false error="connection reset"`)
+	if !ok || attempt.Kind != "error" || attempt.Name != "clip.mp4" || !contains(attempt.Summary, "connection reset") {
+		t.Fatalf("unexpected job_attempt_end entry: ok=%t entry=%+v", ok, attempt)
+	}
+}
+
+func TestJobViewForwardsNoteDuringUploading(t *testing.T) {
+	view := jobView(model.Job{ID: "j1", State: model.JobUploading, Note: "正在补传 42%"}, false)
+	if view.Note != "正在补传 42%" {
+		t.Fatalf("jobView.Note = %q, want 正在补传 42%%", view.Note)
 	}
 }

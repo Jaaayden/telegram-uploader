@@ -28,6 +28,7 @@ const (
 	wmSize          = 0x0005
 	wmActivate      = 0x0006
 	wmClose         = 0x0010
+	wmEndSession    = 0x0016
 	wmGetMinMaxInfo = 0x0024
 	wmSetIcon       = 0x0080
 	wmMoving        = 0x0216
@@ -287,6 +288,13 @@ func windowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		}
 		w.chromium.ShuttingDown()
 		_, _, _ = procDestroyWindow.Call(hwnd)
+	case wmEndSession:
+		if wParam != 0 {
+			w.forceClose = true
+			w.chromium.ShuttingDown()
+			_, _, _ = procDestroyWindow.Call(hwnd)
+		}
+		return 0
 	case wmDestroy:
 		w.removeTray()
 		_, _, _ = procPostQuitMessage.Call(0)

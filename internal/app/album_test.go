@@ -749,3 +749,142 @@ func TestAlbumActiveBatchRejectsSingleCancelAndDefersRemove(t *testing.T) {
 		t.Fatalf("remaining job = %+v, want %s sent", snap.Jobs[0], jobs[1].ID)
 	}
 }
+
+func TestAlbumFreshMediaEmptyDoesNotRestageOrDoubleUpload(t *testing.T) {
+	jobs, _ := fixtureJobs(t, []fixtureJob{
+		{Name: "1.mp4", RandomID: 201},
+		{Name: "2.mp4", RandomID: 202},
+	})
+	for i := range jobs {
+		jobs[i].GroupID = "grp-fresh-media-empty"
+	}
+	store := &memoryQueueStore{jobs: jobs, channel: testChannel()}
+	gateway := newFakeAlbumGateway()
+	now := time.Now().UTC()
+	gateway.stageFunc = func(_ context.Context, request tgtransport.UploadRequest, _ func(model.Progress)) (model.StagedMedia, error) {
+		stagedAt := now
+		return model.StagedMedia{
+			DocumentID:    request.RandomID * 10,
+			AccessHash:    1,
+			FileReference: []byte("ref"),
+			StagedAt:      &stagedAt,
+			PreserveVideo: true,
+		}, nil
+	}
+	gateway.sendFunc = func(context.Context, model.Channel, []tgtransport.AlbumItem) ([]int, error) {
+		return nil, fmt.Errorf("%w：%w", tgtransport.ErrAlbumRejected, tgerr.New(400, "MEDIA_EMPTY"))
+	}
+
+	controller := newLoadedAlbumController(t, store, gateway)
+	if err := controller.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	snap := waitForSnapshot(t, controller, func(s Snapshot) bool {
+		return !s.Running && allJobsState(s.Jobs, model.JobFailed)
+	})
+	if got := len(gateway.StageCalls()); got != 2 {
+		t.Fatalf("StageVideo calls = %d, want 2 (no double upload on fresh PreserveVideo MEDIA_EMPTY)", got)
+	}
+	if got := len(gateway.SendCalls()); got != 1 {
+		t.Fatalf("SendAlbum calls = %d, want 1", got)
+	}
+	if snap.Jobs[0].Staged != nil || snap.Jobs[1].Staged != nil {
+		t.Fatal("failed album jobs must clear Staged")
+	}
+}
+
+func TestAlbumLegacyAndAgedMediaEmptyRestagesOnce(t *testing.T) {
+	t.Run("legacy staged without PreserveVideo", func(t *testing.T) {
+		jobs, _ := fixtureJobs(t, []fixtureJob{
+			{Name: "1.mp4", RandomID: 211},
+			{Name: "2.mp4", RandomID: 212},
+		})
+		for i := range jobs {
+			jobs[i].GroupID = "grp-legacy"
+			jobs[i].Uploaded = jobs[i].Size
+			jobs[i].Staged = &model.StagedMedia{DocumentID: int64(211 + i), AccessHash: 1, FileReference: []byte("old")}
+		}
+		store := &memoryQueueStore{jobs: jobs, channel: testChannel()}
+		gateway := newFakeAlbumGateway()
+		sendCalls := 0
+		gateway.sendFunc = func(context.Context, model.Channel, []tgtransport.AlbumItem) ([]int, error) {
+			sendCalls++
+			if sendCalls == 1 {
+				return nil, fmt.Errorf("%w：%w", tgtransport.ErrAlbumRejected, tgerr.New(400, "MEDIA_EMPTY"))
+			}
+			return []int{801, 802}, nil
+		}
+		controller := newLoadedAlbumController(t, store, gateway)
+		if err := controller.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		waitForSnapshot(t, controller, func(s Snapshot) bool { return !s.Running && allJobsState(s.Jobs, model.JobSent) })
+		if got := len(gateway.StageCalls()); got != 2 {
+			t.Fatalf("StageVideo calls = %d, want 2 (restage legacy once)", got)
+		}
+		if got := len(gateway.SendCalls()); got != 2 {
+			t.Fatalf("SendAlbum calls = %d, want 2", got)
+		}
+	})
+
+	t.Run("aged PreserveVideo staged older than 30m", func(t *testing.T) {
+		jobs, _ := fixtureJobs(t, []fixtureJob{
+			{Name: "1.mp4", RandomID: 221},
+			{Name: "2.mp4", RandomID: 222},
+		})
+		old := time.Now().UTC().Add(-45 * time.Minute)
+		for i := range jobs {
+			jobs[i].GroupID = "grp-aged"
+			jobs[i].Uploaded = jobs[i].Size
+			tCopy := old
+			jobs[i].Staged = &model.StagedMedia{DocumentID: int64(221 + i), AccessHash: 1, FileReference: []byte("old"), StagedAt: &tCopy, PreserveVideo: true}
+		}
+		store := &memoryQueueStore{jobs: jobs, channel: testChannel()}
+		gateway := newFakeAlbumGateway()
+		sendCalls := 0
+		gateway.sendFunc = func(context.Context, model.Channel, []tgtransport.AlbumItem) ([]int, error) {
+			sendCalls++
+			if sendCalls == 1 {
+				return nil, fmt.Errorf("%w：%w", tgtransport.ErrAlbumRejected, tgerr.New(400, "MEDIA_EMPTY"))
+			}
+			return []int{811, 812}, nil
+		}
+		controller := newLoadedAlbumController(t, store, gateway)
+		if err := controller.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		waitForSnapshot(t, controller, func(s Snapshot) bool { return !s.Running && allJobsState(s.Jobs, model.JobSent) })
+		if got := len(gateway.StageCalls()); got != 2 {
+			t.Fatalf("StageVideo calls = %d, want 2 (restage aged once)", got)
+		}
+	})
+}
+
+func TestAlbumFileReferenceEmptyRestagesIndexedItem(t *testing.T) {
+	jobs, _ := fixtureJobs(t, []fixtureJob{
+		{Name: "1.mp4", RandomID: 231},
+		{Name: "2.mp4", RandomID: 232},
+	})
+	for i := range jobs {
+		jobs[i].GroupID = "grp-ref-empty"
+	}
+	store := &memoryQueueStore{jobs: jobs, channel: testChannel()}
+	gateway := newFakeAlbumGateway()
+	sendCalls := 0
+	gateway.sendFunc = func(context.Context, model.Channel, []tgtransport.AlbumItem) ([]int, error) {
+		sendCalls++
+		if sendCalls == 1 {
+			return nil, fmt.Errorf("%w：%w", tgtransport.ErrAlbumRejected, tgerr.New(400, "FILE_REFERENCE_1_EMPTY"))
+		}
+		return []int{821, 822}, nil
+	}
+	controller := newLoadedAlbumController(t, store, gateway)
+	if err := controller.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitForSnapshot(t, controller, func(s Snapshot) bool { return !s.Running && allJobsState(s.Jobs, model.JobSent) })
+	stages := gateway.StageCalls()
+	if len(stages) != 3 || stages[2].RandomID != 232 {
+		t.Fatalf("StageVideo calls = %d (last RandomID=%d), want 3 with last=232", len(stages), stages[len(stages)-1].RandomID)
+	}
+}

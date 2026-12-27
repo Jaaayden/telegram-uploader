@@ -282,3 +282,41 @@ func TestRequestLifecycleFollowsCallerCancellation(t *testing.T) {
 		t.Fatal("request context did not follow caller cancellation")
 	}
 }
+
+func TestNormalizeSOCKS5Address(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{name: "host port", raw: "127.0.0.1:1080", want: "127.0.0.1:1080"},
+		{name: "ipv6", raw: "[::1]:1080", want: "[::1]:1080"},
+		{name: "socks5 prefix", raw: "socks5://127.0.0.1:7890/", want: "127.0.0.1:7890"},
+		{name: "socks5h prefix", raw: "SOCKS5H://proxy.local:1081", want: "proxy.local:1081"},
+		{name: "reject http", raw: "http://127.0.0.1:7890", wantErr: true},
+		{name: "reject https", raw: "https://127.0.0.1:7890", wantErr: true},
+		{name: "empty", raw: "   ", wantErr: true},
+		{name: "missing port", raw: "127.0.0.1", wantErr: true},
+		{name: "missing host", raw: ":1080", wantErr: true},
+		{name: "bad port zero", raw: "127.0.0.1:0", wantErr: true},
+		{name: "bad port range", raw: "127.0.0.1:70000", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormalizeSOCKS5Address(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("NormalizeSOCKS5Address(%q) = %q, nil; want error", tc.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NormalizeSOCKS5Address(%q) error = %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("NormalizeSOCKS5Address(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}

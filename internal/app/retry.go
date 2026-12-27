@@ -70,14 +70,17 @@ func (c *Controller) transferJobWithRetry(
 	cancel context.CancelFunc,
 	stage bool,
 ) (transferResult, error) {
-	for retryIndex := 0; ; retryIndex++ {
+	stalledRetries := 0
+	totalRetries := 0
+	maxTotalRetries := max(len(c.uploadRetryDelays)*10, 50)
+	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return transferResult{}, err
 		}
 		if c.queuePaused() {
 			return transferResult{}, errQueuePaused
 		}
-		if retryIndex == 0 && c.beforeUploadAttempt != nil {
+		if attempt == 0 && c.beforeUploadAttempt != nil {
 			c.beforeUploadAttempt(job)
 		}
 
@@ -115,8 +118,8 @@ func (c *Controller) transferJobWithRetry(
 			return transferResult{}, errQueueJobNotRunnable
 		}
 		current := &c.jobs[currentIndex]
-		validState := retryIndex == 0 && (current.State == model.JobQueued || current.State == model.JobInterrupted) ||
-			retryIndex > 0 && (current.State == model.JobUploading || current.State == model.JobSending)
+		validState := attempt == 0 && (current.State == model.JobQueued || current.State == model.JobInterrupted) ||
+			attempt > 0 && (current.State == model.JobUploading || current.State == model.JobSending)
 		if !validState {
 			currentState := current.State
 			if currentState == model.JobCancelled {
@@ -124,7 +127,7 @@ func (c *Controller) transferJobWithRetry(
 				_ = file.Close()
 				return transferResult{}, errQueueJobCancelled
 			}
-			if retryIndex == 0 {
+			if attempt == 0 {
 				c.mu.Unlock()
 				_ = file.Close()
 				return transferResult{}, errQueueJobNotRunnable
@@ -139,11 +142,13 @@ func (c *Controller) transferJobWithRetry(
 			resume = tgtransport.ResumeToken{}
 			clearResume(current)
 		}
+		fileIDBefore := resume.FileID
+		partsBefore := resume.Parts
 		current.Metadata = metadata
 		current.State = model.JobUploading
 		current.Uploaded = resume.ResumedBytes()
 		current.BytesPerSecond = 0
-		if retryIndex == 0 {
+		if attempt == 0 {
 			current.StartedAt = &now
 		}
 		current.Error = ""
@@ -157,7 +162,7 @@ func (c *Controller) transferJobWithRetry(
 		c.queueRevision++
 		c.notifyLocked()
 		c.mu.Unlock()
-		_ = diagnostics.Logf("upload_attempt_start id=%s attempt=%d retry=%d stage=%t", job.ID, attemptID, retryIndex, stage)
+		_ = diagnostics.Logf("upload_attempt_start id=%s attempt=%d retry=%d stage=%t", job.ID, attemptID, stalledRetries, stage)
 		if err := c.persist(); err != nil {
 			_ = file.Close()
 			return transferResult{}, fmt.Errorf("%w：保存上传状态失败：%v", errQueuePersistenceLost, err)
@@ -242,28 +247,46 @@ func (c *Controller) transferJobWithRetry(
 		if c.activeID == job.ID && c.activeAttempt == attemptID {
 			c.activeAttempt = 0
 		}
+		madeProgress := false
+		if currentIdx := findJobIndexLocked(c.jobs, job.ID); currentIdx >= 0 {
+			cur := &c.jobs[currentIdx]
+			if cur.UploadParts > partsBefore || (cur.UploadFileID != 0 && cur.UploadFileID != fileIDBefore && cur.UploadParts > 0) {
+				madeProgress = true
+			}
+		}
 		c.mu.Unlock()
 
 		if !isRetryableUploadError(ctx, err) {
 			return transferResult{}, err
 		}
-		if retryIndex >= len(c.uploadRetryDelays) {
-			if len(c.uploadRetryDelays) == 0 {
-				return transferResult{}, err
-			}
+		if len(c.uploadRetryDelays) == 0 {
+			return transferResult{}, err
+		}
+		if madeProgress {
+			stalledRetries = 0
+		}
+		if stalledRetries >= len(c.uploadRetryDelays) {
 			return transferResult{}, fmt.Errorf("自动重试 %d 次后仍失败：%w", len(c.uploadRetryDelays), err)
 		}
+		if totalRetries >= maxTotalRetries {
+			return transferResult{}, fmt.Errorf("自动重试 %d 次后仍未完成：%w", totalRetries, err)
+		}
 
-		delay := c.uploadRetryDelays[retryIndex]
+		delay := c.uploadRetryDelays[stalledRetries]
+		stalledRetries++
+		totalRetries++
 		_ = diagnostics.Logf(
-			"upload_retry_wait id=%s retry=%d max_retries=%d delay_ms=%d error_type=%T",
+			"upload_retry_wait id=%s retry=%d max_retries=%d total_retries=%d progressed=%t delay_ms=%d error_type=%T error=%q",
 			job.ID,
-			retryIndex+1,
+			stalledRetries,
 			len(c.uploadRetryDelays),
+			totalRetries,
+			madeProgress,
 			delay.Milliseconds(),
 			err,
+			diagnostics.SummarizeError(err),
 		)
-		if err := c.waitBeforeUploadRetry(ctx, job.ID, err, delay, retryIndex+1); err != nil {
+		if err := c.waitBeforeUploadRetry(ctx, job.ID, err, delay, stalledRetries); err != nil {
 			return transferResult{}, err
 		}
 	}
@@ -294,9 +317,14 @@ func (c *Controller) waitBeforeUploadRetry(
 		return errors.New("上传队列在重试期间发生了变化")
 	}
 	current := findJobIndexLocked(c.jobs, jobID)
+	var resumed int64
+	if token := resumeToken(&c.jobs[current]); token.Usable(c.jobs[current].Size) {
+		resumed = token.ResumedBytes()
+	}
 	c.jobs[current].State = model.JobUploading
-	c.jobs[current].Uploaded = 0
+	c.jobs[current].Uploaded = resumed
 	c.jobs[current].BytesPerSecond = 0
+	c.jobs[current].Note = ""
 	c.jobs[current].Error = retryMessage
 	c.queueRevision++
 	c.retryWaitActive = true
