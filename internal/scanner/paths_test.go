@@ -3,6 +3,8 @@ package scanner
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/Jaaayden/telegram-uploader/internal/model"
@@ -106,7 +108,31 @@ func TestScanSkipsAppleDoubleFiles(t *testing.T) {
 	}
 }
 
-func TestScanPathsPreservesTrailingSpaceAndDedupsSameFile(t *testing.T) {
+func TestScanPathsDedupsSameFile(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "album")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "photo.jpg")
+	writeFile(t, file, 64)
+	inputs := []string{dir, file}
+	if runtime.GOOS == "windows" {
+		inputs = append(inputs, strings.ToUpper(file))
+	}
+	res, err := ScanPaths(inputs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Jobs) != 1 || res.Jobs[0].Name != "photo.jpg" {
+		t.Fatalf("expected 1 deduped job, got %+v", res)
+	}
+}
+
+func TestScanPathsPreservesTrailingSpace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Win32 strips trailing spaces from directory names")
+	}
 	root := t.TempDir()
 	spacedDir := filepath.Join(root, "album ")
 	if err := os.MkdirAll(spacedDir, 0o755); err != nil {
