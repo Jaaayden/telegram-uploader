@@ -157,6 +157,9 @@ func videoDimensions(track *mp4.TrakBox) (width, height int, ok bool) {
 		width, okWidth := fixed32Pixels(track.Tkhd.Width)
 		height, okHeight := fixed32Pixels(track.Tkhd.Height)
 		if okWidth && okHeight {
+			if isQuarterTurnMatrix(track.Tkhd.Matrix) {
+				return height, width, true
+			}
 			return width, height, true
 		}
 	}
@@ -171,9 +174,17 @@ func videoDimensions(track *mp4.TrakBox) (width, height int, ok bool) {
 		if !ok || visual.Width == 0 || visual.Height == 0 {
 			continue
 		}
-		return int(visual.Width), int(visual.Height), true
+		w, h := int(visual.Width), int(visual.Height)
+		if track.Tkhd != nil && isQuarterTurnMatrix(track.Tkhd.Matrix) {
+			return h, w, true
+		}
+		return w, h, true
 	}
 	return 0, 0, false
+}
+
+func isQuarterTurnMatrix(m [9]int32) bool {
+	return m[0] == 0 && m[4] == 0 && m[1] != 0 && m[3] != 0
 }
 
 func fixed32Pixels(value mp4.Fixed32) (int, bool) {

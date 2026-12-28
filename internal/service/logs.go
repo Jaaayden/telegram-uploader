@@ -149,10 +149,11 @@ func (s *Service) pruneLogsForRemovedJobs() {
 		return
 	}
 	s.logs = filtered
+	out := append([]model.LogEntry(nil), filtered...)
 	ready := s.frontReady
 	s.mu.Unlock()
 	if ready {
-		s.emit("logs-reset", filtered)
+		s.emit("logs-reset", out)
 	}
 }
 
@@ -246,7 +247,7 @@ func parseDiskLogMessage(ts string, message string) (model.LogEntry, bool) {
 		return model.LogEntry{
 			TimeMs:  t.UnixMilli(),
 			Kind:    "album",
-			Summary: fmt.Sprintf("合并发送成功：共 %s 个视频（提交耗时 %s）", fields["count"], fields["elapsed"]),
+			Summary: fmt.Sprintf("合并发送成功：共 %s 个文件（提交耗时 %s）", fields["count"], fields["elapsed"]),
 		}, true
 	case "job_moved":
 		dest := filepath.Base(fields["dest"])
@@ -262,7 +263,7 @@ func parseDiskLogMessage(ts string, message string) (model.LogEntry, bool) {
 			return model.LogEntry{}, false
 		}
 		if fields["outcome_unknown"] == "true" {
-			summary := fmt.Sprintf("合并消息（%s 个视频）提交结果不确定，请先检查频道（耗时 %s）", fields["count"], fields["elapsed"])
+			summary := fmt.Sprintf("合并消息（%s 个文件）提交结果不确定，请先检查频道（耗时 %s）", fields["count"], fields["elapsed"])
 			return model.LogEntry{
 				TimeMs:  t.UnixMilli(),
 				Kind:    "warn",
@@ -270,7 +271,7 @@ func parseDiskLogMessage(ts string, message string) (model.LogEntry, bool) {
 				Summary: summary,
 			}, true
 		}
-		summary := fmt.Sprintf("合并发送失败（%s 个视频，耗时 %s）", fields["count"], fields["elapsed"])
+		summary := fmt.Sprintf("合并发送失败（%s 个文件，耗时 %s）", fields["count"], fields["elapsed"])
 		if fields["error"] != "" {
 			summary += "：" + fields["error"]
 		}
@@ -320,7 +321,7 @@ func parseDiskLogMessage(ts string, message string) (model.LogEntry, bool) {
 			TimeMs:    t.UnixMilli(),
 			Kind:      "summary",
 			SentBytes: sentBytes,
-			Summary:   fmt.Sprintf("本轮上传结束：共 %d 个视频，上传耗时 %s，平均速度 %s", sent, fields["upload_time"], fields["avg_speed"]),
+			Summary:   fmt.Sprintf("本轮上传结束：共 %d 个文件，上传耗时 %s，平均速度 %s", sent, fields["upload_time"], fields["avg_speed"]),
 		}, true
 	default:
 		return model.LogEntry{}, false

@@ -11,7 +11,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-APP_NAME="TelegramVideoUploader"
+APP_NAME="TelegramUploader"
 BUILD_DIR="${BUILD_DIR:-build}"
 GO_BIN="${GO:-go}"
 HOST_OS="$(uname -s)"
@@ -29,7 +29,7 @@ fi
 mkdir -p "$BUILD_DIR"
 
 if [[ "$HOST_OS" != "Darwin" ]]; then
-  "$GO_BIN" build -trimpath -ldflags="$LDFLAGS" -o "$BUILD_DIR/$APP_NAME" ./cmd/tg-video-uploader
+  "$GO_BIN" build -trimpath -ldflags="$LDFLAGS" -o "$BUILD_DIR/$APP_NAME" ./cmd/telegram-uploader
   printf 'Built %s\n' "$BUILD_DIR/$APP_NAME"
   exit 0
 fi
@@ -52,7 +52,7 @@ export CGO_LDFLAGS="$MIN_VERSION_FLAG"
 APP_BUNDLE="$BUILD_DIR/$CLANG_ARCH/$APP_NAME.app"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-"$GO_BIN" build -trimpath -ldflags="$LDFLAGS" -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME" ./cmd/tg-video-uploader
+"$GO_BIN" build -trimpath -ldflags="$LDFLAGS" -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME" ./cmd/telegram-uploader
 sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$APP_BUNDLE/Contents/Info.plist"
 cp packaging/macos/AppIcon.icns "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 plutil -lint "$APP_BUNDLE/Contents/Info.plist" > /dev/null

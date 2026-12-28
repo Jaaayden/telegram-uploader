@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"time"
 
 	"github.com/Jaaayden/telegram-uploader/internal/diagnostics"
@@ -33,8 +34,9 @@ func waitForUploadRetry(ctx context.Context, delay time.Duration) error {
 }
 
 type transferResult struct {
-	messageID int
-	staged    model.StagedMedia
+	messageID  int
+	staged     model.StagedMedia
+	uploadSize int64
 }
 
 func (c *Controller) uploadJobWithRetryHook(
@@ -43,12 +45,12 @@ func (c *Controller) uploadJobWithRetryHook(
 	channel model.Channel,
 	cancel context.CancelFunc,
 	onBeforeSend func(),
-) (int, error) {
+) (int, int64, error) {
 	result, err := c.transferJobWithRetry(ctx, job, channel, cancel, false, onBeforeSend)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return result.messageID, nil
+	return result.messageID, result.uploadSize, nil
 }
 
 func (c *Controller) stageJobWithRetry(
@@ -56,12 +58,12 @@ func (c *Controller) stageJobWithRetry(
 	job model.Job,
 	channel model.Channel,
 	cancel context.CancelFunc,
-) (model.StagedMedia, error) {
+) (model.StagedMedia, int64, error) {
 	result, err := c.transferJobWithRetry(ctx, job, channel, cancel, true, nil)
 	if err != nil {
-		return model.StagedMedia{}, err
+		return model.StagedMedia{}, 0, err
 	}
-	return result.staged, nil
+	return result.staged, result.uploadSize, nil
 }
 
 func (c *Controller) transferJobWithRetry(
@@ -75,6 +77,10 @@ func (c *Controller) transferJobWithRetry(
 	stalledRetries := 0
 	totalRetries := 0
 	maxTotalRetries := max(len(c.uploadRetryDelays)*10, 50)
+	var cachedConverted *preparedJobInput
+	defer func() {
+		cachedConverted.cleanup()
+	}()
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return transferResult{}, err
@@ -86,15 +92,64 @@ func (c *Controller) transferJobWithRetry(
 			c.beforeUploadAttempt(job)
 		}
 
-		// Reopen and revalidate the source for every attempt: the file must be
-		// unchanged for a resumed upload to be valid, and a fresh handle keeps
-		// attempts independent of each other.
-		file, metadata, err := openVerifiedJob(job)
-		if err != nil {
-			return transferResult{}, err
+		// Quick pre-check before touching the filesystem or converting images.
+		c.mu.RLock()
+		preIdx := findJobIndexLocked(c.jobs, job.ID)
+		var preState model.JobState
+		if preIdx >= 0 {
+			preState = c.jobs[preIdx].State
+		}
+		c.mu.RUnlock()
+		if preIdx < 0 {
+			return transferResult{}, errQueueJobNotRunnable
+		}
+		preValid := attempt == 0 && (preState == model.JobQueued || preState == model.JobInterrupted) ||
+			attempt > 0 && (preState == model.JobUploading || preState == model.JobSending)
+		if !preValid {
+			if preState == model.JobCancelled {
+				return transferResult{}, errQueueJobCancelled
+			}
+			if attempt == 0 {
+				return transferResult{}, errQueueJobNotRunnable
+			}
+			return transferResult{}, fmt.Errorf("任务状态已变为 %s，停止上传", preState)
+		}
+
+		// Reopen and revalidate the source for every attempt; reuse any
+		// converted photo temp file created within this call if the original
+		// file metadata is unchanged.
+		var input *preparedJobInput
+		if cachedConverted != nil && cachedConverted.tempPath != "" {
+			if info, statErr := os.Lstat(job.Path); statErr == nil && info.Mode().IsRegular() && info.Size() == job.Size && info.ModTime().Equal(job.ModTime) {
+				if tmpFile, openErr := os.Open(cachedConverted.tempPath); openErr == nil {
+					input = &preparedJobInput{
+						file:       tmpFile,
+						imageMeta:  cachedConverted.imageMeta,
+						uploadName: cachedConverted.uploadName,
+						uploadSize: cachedConverted.uploadSize,
+					}
+				}
+			}
+		}
+		if input == nil {
+			var openErr error
+			input, openErr = openVerifiedJob(ctx, job)
+			if openErr != nil {
+				return transferResult{}, openErr
+			}
+			if input.tempPath != "" {
+				cachedConverted.cleanup()
+				cachedConverted = &preparedJobInput{
+					imageMeta:  input.imageMeta,
+					uploadName: input.uploadName,
+					uploadSize: input.uploadSize,
+					tempPath:   input.tempPath,
+				}
+				input.tempPath = ""
+			}
 		}
 		if err := ctx.Err(); err != nil {
-			_ = file.Close()
+			input.cleanup()
 			return transferResult{}, err
 		}
 
@@ -102,7 +157,7 @@ func (c *Controller) transferJobWithRetry(
 		c.mu.Lock()
 		if err := ctx.Err(); err != nil {
 			c.mu.Unlock()
-			_ = file.Close()
+			input.cleanup()
 			return transferResult{}, err
 		}
 		// Pause may have been requested after the file check. Re-check while
@@ -110,13 +165,13 @@ func (c *Controller) transferJobWithRetry(
 		// files or retry attempts.
 		if c.paused || c.pauseRequested {
 			c.mu.Unlock()
-			_ = file.Close()
+			input.cleanup()
 			return transferResult{}, errQueuePaused
 		}
 		currentIndex := findJobIndexLocked(c.jobs, job.ID)
 		if currentIndex < 0 {
 			c.mu.Unlock()
-			_ = file.Close()
+			input.cleanup()
 			return transferResult{}, errQueueJobNotRunnable
 		}
 		current := &c.jobs[currentIndex]
@@ -126,27 +181,28 @@ func (c *Controller) transferJobWithRetry(
 			currentState := current.State
 			if currentState == model.JobCancelled {
 				c.mu.Unlock()
-				_ = file.Close()
+				input.cleanup()
 				return transferResult{}, errQueueJobCancelled
 			}
 			if attempt == 0 {
 				c.mu.Unlock()
-				_ = file.Close()
+				input.cleanup()
 				return transferResult{}, errQueueJobNotRunnable
 			}
 			c.mu.Unlock()
-			_ = file.Close()
+			input.cleanup()
 			return transferResult{}, fmt.Errorf("任务状态已变为 %s，停止上传", currentState)
 		}
 		// Continue a partial upload of this file whenever there is one.
 		resume := resumeToken(current)
-		if !resume.Usable(current.Size) {
+		if input.uploadSize != current.Size || !resume.Usable(current.Size) {
 			resume = tgtransport.ResumeToken{}
 			clearResume(current)
 		}
 		fileIDBefore := resume.FileID
 		partsBefore := resume.Parts
-		current.Metadata = metadata
+		current.Metadata = input.metadata
+		latestCaption := effectiveSingleCaption(*current)
 		current.State = model.JobUploading
 		current.Uploaded = resume.ResumedBytes()
 		current.BytesPerSecond = 0
@@ -166,7 +222,7 @@ func (c *Controller) transferJobWithRetry(
 		c.mu.Unlock()
 		_ = diagnostics.Logf("upload_attempt_start id=%s attempt=%d retry=%d stage=%t", job.ID, attemptID, stalledRetries, stage)
 		if err := c.persist(); err != nil {
-			_ = file.Close()
+			input.cleanup()
 			return transferResult{}, fmt.Errorf("%w：保存上传状态失败：%v", errQueuePersistenceLost, err)
 		}
 		// Persist can overlap a Pause or CancelAll call. Treat this locked check
@@ -183,31 +239,35 @@ func (c *Controller) transferJobWithRetry(
 		}
 		c.mu.Unlock()
 		if ctxErr != nil {
-			_ = file.Close()
+			input.cleanup()
 			return transferResult{}, ctxErr
 		}
 		if paused {
-			_ = file.Close()
+			input.cleanup()
 			return transferResult{}, errQueuePaused
 		}
 
+		var err error
 		gateway := c.currentGateway()
 		if gateway == nil {
 			err = tgtransport.ErrNotConnected
 		} else {
 			caption := ""
 			if !stage {
-				caption = effectiveSingleCaption(job)
+				caption = latestCaption
 			}
 			request := tgtransport.UploadRequest{
-				Channel:  channel,
-				Path:     job.Path,
-				File:     file,
-				Name:     job.Name,
-				Caption:  caption,
-				RandomID: job.RandomID,
-				Metadata: metadata,
-				Resume:   resume,
+				Channel:       channel,
+				Path:          job.Path,
+				File:          input.file,
+				Name:          input.uploadName,
+				Caption:       caption,
+				RandomID:      job.RandomID,
+				Metadata:      input.metadata,
+				MediaKind:     job.EffectiveMediaKind(),
+				ImageSendMode: job.EffectiveImageSendMode(),
+				ImageMetadata: input.imageMeta,
+				Resume:        resume,
 				OnCheckpoint: func(token tgtransport.ResumeToken) {
 					c.applyCheckpoint(job.ID, attemptID, token)
 				},
@@ -216,7 +276,7 @@ func (c *Controller) transferJobWithRetry(
 				},
 			}
 			onProgress := func(progress model.Progress) {
-				c.applyProgressForAttempt(job.ID, attemptID, progress)
+				c.applyProgressForAttempt(job.ID, attemptID, scaleProgressToJob(progress, input.uploadSize, job.Size))
 			}
 			if stage {
 				albumGateway, ok := gateway.(tgtransport.AlbumGateway)
@@ -226,8 +286,9 @@ func (c *Controller) transferJobWithRetry(
 					var staged model.StagedMedia
 					staged, err = albumGateway.StageVideo(ctx, request, onProgress)
 					if err == nil {
-						_ = file.Close()
-						return transferResult{staged: staged}, nil
+						uploadSize := input.uploadSize
+						input.cleanup()
+						return transferResult{staged: staged, uploadSize: uploadSize}, nil
 					}
 				}
 			} else {
@@ -245,12 +306,13 @@ func (c *Controller) transferJobWithRetry(
 				if err == nil {
 					// A read-only file close failure after Telegram confirmed the send
 					// must not turn a successful message into a retryable failure.
-					_ = file.Close()
-					return transferResult{messageID: messageID}, nil
+					uploadSize := input.uploadSize
+					input.cleanup()
+					return transferResult{messageID: messageID, uploadSize: uploadSize}, nil
 				}
 			}
 		}
-		_ = file.Close()
+		input.cleanup()
 		c.mu.Lock()
 		if c.activeID == job.ID && c.activeAttempt == attemptID {
 			c.activeAttempt = 0

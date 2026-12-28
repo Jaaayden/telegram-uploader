@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="packaging/icon/icon-256.png" alt="Telegram Video Uploader icon" width="96" height="96">
+  <img src="packaging/icon/icon-256.png" alt="Telegram Uploader icon" width="96" height="96">
 </p>
 
-<h1 align="center">Telegram Video Uploader</h1>
+<h1 align="center">Telegram Uploader</h1>
 
 <p align="center">
-  A focused macOS &amp; Windows desktop app that queues local MP4 files and uploads them strictly in order to a Telegram channel via MTProto Bot API — bypassing the 50&nbsp;MB limit with resumable chunks, optional 10-video albums, and custom captions.
+  A focused macOS &amp; Windows desktop app that queues local MP4 videos and images and uploads them strictly in order to a Telegram channel via MTProto Bot API — bypassing the 50&nbsp;MB limit with resumable chunks, single or multi-item albums (2–10 items), photo/original modes, and custom captions.
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/main-dark.png">
-    <img src="docs/screenshots/main-light.png" alt="Telegram Video Uploader main queue window showing sequential MP4 uploads, completion stats, live speed, and oversize warning (demo data, zh-CN UI)" width="900">
+    <img src="docs/screenshots/main-light.png" alt="Telegram Uploader main queue window showing sequential uploads, completion stats, live speed, and oversize warning (demo data, zh-CN UI)" width="900">
   </picture>
   <br>
   <em>Main queue running in safe <code>--demo</code> mode (follows system light/dark theme; current desktop UI is Simplified Chinese only).</em>
@@ -46,7 +46,9 @@
 
 ## Why This App
 
-- **Strict sequential order & optional albums:** Files upload one after another so channel messages match your queue order. Each video posts as its own message (default caption: filename without `.mp4`), or group up to **10 videos** into one Telegram media group with a combined newline caption (truncated safely at 1,024 UTF-16 code units).
+- **Strict sequential order &amp; flexible albums:** Files upload one after another so channel messages match your queue order. Send individually (default caption: filename without media extension), or group **2–10 items** into one Telegram media group with a combined newline caption (truncated safely at 1,024 UTF-16 code units). You can also **Merge into Group** or **Split to Single** directly inside the queue.
+- **Videos and images (photo or original file):** Supports `.mp4` videos and `.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.bmp`, `.tif`, `.tiff`, `.heic`, `.heif` images with lazy list thumbnails. Choose **Photo** (compressed preview/grid, album-compatible with videos) or **Original Document** (lossless, no 10 MB/dimension cap; kept in separate document groups per Telegram rules). Oversize (`> 10 MB`), large (`W+H > 10,000 px`), extreme-ratio (`> 20:1`), WebP, or HEIC images trigger a choice right in the add-queue modal: auto-convert/resize to JPG, send as original document, or skip.
+  - **HEIC platform support:** macOS uses built-in `/usr/bin/sips`; Windows uses native **WIC** (`windowscodecs.dll`, pure Go, zero CGO) — when HEIF/HEVC extensions are missing on Windows, the modal flags it cleanly and offers original-document upload or skip.
 - **Bot-only MTProto upload (no 50 MB cap):** Never logs into a personal phone account. Uploads directly over Telegram MTProto via `gotd/td` and displays the Bot's real server-reported file size limit (typically ~2 GiB / 1.95 GiB).
 - **No duplicate posts on interruption:** Failures during chunk transfer retry automatically (5 times, `2/5/10/20/40s` backoff) from confirmed `512 KiB` parts. Interruptions at the final message-submission step stop as **"待确认" (Needs Confirmation)** instead of retrying blindly.
 - **Persistent queue with full control:** Drag-and-drop files or folders, duplicate detection, drag-to-reorder, batch Caption templates (`{name}`, `{index}`, `{total}`), safe cross-volume file moving (SHA-256 verified before removing source), pause/resume, scheduled start, and background menu bar / tray operation.
@@ -116,7 +118,7 @@ flowchart LR
 Copy this prompt into your AI coding agent (Antigravity, Codex, Cursor, etc.):
 
 ```text
-Follow https://github.com/Jaaayden/telegram-uploader/blob/main/docs/agent-setup.md to install and verify Telegram Video Uploader on this machine (download the latest stable release asset, verify SHA256SUMS, handle OS first-launch warnings, and run a safe --version / --demo check without requesting or saving any Telegram credentials).
+Follow https://github.com/Jaaayden/telegram-uploader/blob/main/docs/agent-setup.md to install and verify Telegram Uploader on this machine (download the latest stable release asset, verify SHA256SUMS, handle OS first-launch warnings, and run a safe --version / --demo check without requesting or saving any Telegram credentials).
 ```
 
 See [`docs/agent-setup.md`](./docs/agent-setup.md) for the step-by-step agent playbook (OS detection, checksum verification, macOS `/Applications` placement, Windows WebView2 check, troubleshooting, and redaction boundaries).
@@ -127,18 +129,21 @@ Download the package matching your system from [GitHub Releases](https://github.
 
 | Platform | Release Asset | Min OS &amp; Runtime |
 | :--- | :--- | :--- |
-| macOS (Apple Silicon) | `TelegramVideoUploader-macos-arm64.zip` | macOS 12+ (`WKWebView`, built-in) |
-| macOS (Intel) | `TelegramVideoUploader-macos-x86_64.zip` | macOS 12+ (`WKWebView`, built-in) |
-| Windows (64-bit) | `TelegramVideoUploader-windows-amd64.exe` | Windows 10 / 11 + Microsoft Edge WebView2 Runtime (built into Win11 &amp; updated Win10; app shows official install URL if missing) |
+| macOS (Apple Silicon) | `TelegramUploader-macos-arm64.zip` | macOS 12+ (`WKWebView`, built-in) |
+| macOS (Intel) | `TelegramUploader-macos-x86_64.zip` | macOS 12+ (`WKWebView`, built-in) |
+| Windows (64-bit) | `TelegramUploader-windows-amd64.exe` | Windows 10 / 11 + Microsoft Edge WebView2 Runtime (built into Win11 &amp; updated Win10; app shows official install URL if missing) |
 | Checksums | `SHA256SUMS` | Verify integrity of downloaded assets |
 
-- `v*` tags are stable releases; `nightly` is a rolling prerelease published on demand via `workflow_dispatch` (with `publish_nightly=true`). The in-app updater only checks **stable** `releases/latest`, checks on launch and every 24 hours (toggleable), uses your configured SOCKS5 proxy, verifies byte size and `SHA256SUMS`, and keeps the previous copy beside the new one until the next healthy launch (macOS: `.TelegramVideoUploader.app.previous`; Windows: `*.exe.old`).
+- `v*` tags are stable releases; `nightly` is a rolling prerelease published on demand via `workflow_dispatch` (with `publish_nightly=true`). The in-app updater only checks **stable** `releases/latest`, checks on launch and every 24 hours (toggleable), uses your configured SOCKS5 proxy, verifies byte size and `SHA256SUMS`, and keeps the previous copy beside the new one until the next healthy launch (macOS: `.TelegramUploader.app.previous`; Windows: `*.exe.old`).
 - **Auto-update boundaries:** Updates cannot install while an upload is running, from a read-only folder, or while macOS runs the app via App Translocation (drag the `.app` to `/Applications` first). Development and `--demo` builds disable the updater.
+
+> [!NOTE]
+> **Upgrading from `TelegramVideoUploader` (≤ `v2026.12.1`):** Because the app bundle, executable, and release assets were renamed to `TelegramUploader`, please download `TelegramUploader` once manually and remove the old `TelegramVideoUploader.app`/`.exe`. On first launch, your existing data folder (`TelegramVideoUploader` → `TelegramUploader`) and OS keyring entries (`telegram-video-uploader` → `telegram-uploader`) migrate automatically (macOS Keychain may prompt once for permission). Subsequent releases update in-app normally.
 
 > [!IMPORTANT]
 > **First launch (unsigned builds):** Release binaries are currently **not** Apple-notarized (macOS uses ad-hoc signing) or Windows code-signed.
-> - **macOS:** Move `TelegramVideoUploader.app` into `/Applications`, then right-click → **Open**, or run:
->   `xattr -dr com.apple.quarantine /Applications/TelegramVideoUploader.app`
+> - **macOS:** Move `TelegramUploader.app` into `/Applications`, then right-click → **Open**, or run:
+>   `xattr -dr com.apple.quarantine /Applications/TelegramUploader.app`
 > - **Windows:** If SmartScreen shows "Unknown publisher", select **More info → Run anyway**.
 
 ### Quick Start
@@ -181,10 +186,10 @@ Download the package matching your system from [GitHub Releases](https://github.
 
 ## Privacy, Security & Reliability
 
-- **Local data directory** (mode `0700`; files `0600`; override via `TVU_DATA_DIR` for dev/demo):
-  - **macOS:** `~/Library/Application Support/TelegramVideoUploader/`
-  - **Windows:** `%AppData%\TelegramVideoUploader\`
-- **Credentials &amp; session encryption:** `Bot Token`, `API Hash`, `Proxy Password`, and the base64 32-byte `session_key` are stored **only** in the OS keyring (`telegram-video-uploader` via `zalando/go-keyring`: macOS Keychain / Windows Credential Manager) — never in JSON files. `telegram-session.enc` is encrypted with **AES-256-GCM** (nonce prepended, atomic `0600` write).
+- **Local data directory** (mode `0700`; files `0600`; override via `TU_DATA_DIR`, legacy fallback `TVU_DATA_DIR`):
+  - **macOS:** `~/Library/Application Support/TelegramUploader/` (auto-migrated from `TelegramVideoUploader/`)
+  - **Windows:** `%AppData%\TelegramUploader\` (auto-migrated from `TelegramVideoUploader\`)
+- **Credentials &amp; session encryption:** `Bot Token`, `API Hash`, `Proxy Password`, and the base64 32-byte `session_key` are stored **only** in the OS keyring (`telegram-uploader` via `zalando/go-keyring`: macOS Keychain / Windows Credential Manager; auto-copied once from `telegram-video-uploader`) — never in JSON files. `telegram-session.enc` is encrypted with **AES-256-GCM** (nonce prepended, atomic `0600` write).
 - **Network &amp; telemetry:** **Zero telemetry, zero analytics, zero automatic log uploads.** Normal desktop builds listen on **no network ports** (UI loads from memory via WKWebView / WebView2). Outbound connections go only to Telegram MTProto servers (optionally via your SOCKS5 proxy) and GitHub API/Releases for update checks (toggleable). Update checksums (`SHA256SUMS`) protect against corrupted downloads over HTTPS; they are not an independent code signature.
 - **Log privacy &amp; redaction:** Disk logging (`logs/app.log`) can be turned off via the **持久化保存到磁盘** toggle and wiped anytime with **清除日志** (deletes both UI panel and disk backups). `app.log` redacts common credential formats (`api_hash`, `bot_token`, `password`, `secret`, `bearer`, Telegram bot-token patterns), though it records **video basenames** (without folder paths). `crash-<run-id>.log` is raw Go runtime panic output and is **not redacted** — always inspect before sharing.
 
@@ -227,13 +232,13 @@ On Windows, if the window closes silently without a Go crash file (e.g., GPU dri
 
 | Symptom | Platform | Fix |
 | :--- | :--- | :--- |
-| "Developer cannot be verified" | macOS | Move `.app` to `/Applications`, right-click → **Open**, or run `xattr -dr com.apple.quarantine /Applications/TelegramVideoUploader.app`. |
+| "Developer cannot be verified" | macOS | Move `.app` to `/Applications`, right-click → **Open**, or run `xattr -dr com.apple.quarantine /Applications/TelegramUploader.app`. |
 | In-app update says read-only / App Translocation | macOS | Drag the `.app` out of Downloads/DMG into `/Applications` before launching, or download the new zip manually. |
 | "Microsoft Edge WebView2 runtime not found" | Windows | Install the official Evergreen WebView2 Runtime linked in the dialog, then relaunch. |
 | SmartScreen "Unknown publisher" warning | Windows | Click **More info → Run anyway** (binaries are not yet code-signed). |
 | Job stuck in **待确认 (Needs Confirmation)** | All | Open your Telegram channel and check if the video posted, then choose **已送达 (Mark Sent)**, **重新上传 (Re-upload)**, or **跳过 (Skip)**. |
 | Update or Telegram connection times out | All | Configure your `SOCKS5` proxy in **设置 → Telegram 连接**; the updater automatically uses the same proxy. |
-| Need to roll back a broken update | macOS / Windows | Restore the parked copy beside the app (macOS: `.TelegramVideoUploader.app.previous`; Windows: `*.exe.old`). |
+| Need to roll back a broken update | macOS / Windows | Restore the parked copy beside the app (macOS: `.TelegramUploader.app.previous`; Windows: `*.exe.old`). |
 | Why not use a personal account for Premium 4 GB? | All | Telegram does not grant personal Premium limits to Bots, and avoiding user-account automation reduces account-restriction risk. |
 
 </details>
@@ -259,21 +264,21 @@ Requires **Go 1.26+**. macOS needs Xcode Command Line Tools (tiny Objective-C `W
 ```bash
 # macOS (set GOARCH=amd64 to cross-build Intel on Apple Silicon)
 ./scripts/build.sh
-open build/arm64/TelegramVideoUploader.app
+open build/arm64/TelegramUploader.app
 ```
 
 ```powershell
 # Windows PowerShell
 ./scripts/build.ps1
-./build/TelegramVideoUploader.exe
+./build/TelegramUploader.exe
 ```
 
 Credential-free development modes (use an isolated temp directory; never touch real queues, settings, or keyring):
 
 ```bash
-go run ./cmd/tg-video-uploader --demo                           # Sample videos + simulated Telegram
-go run ./cmd/tg-video-uploader --demo --dev-http 127.0.0.1:4599 # Loopback browser preview (unauthenticated, dev only)
-go run ./cmd/tg-video-uploader --smoke                          # Open window, confirm UI loads, exit
+go run ./cmd/telegram-uploader --demo                           # Sample videos & images + simulated Telegram
+go run ./cmd/telegram-uploader --demo --dev-http 127.0.0.1:4599 # Loopback browser preview (unauthenticated, dev only)
+go run ./cmd/telegram-uploader --smoke                          # Open window, confirm UI loads, exit
 ```
 
 </details>
@@ -311,7 +316,8 @@ Real Telegram end-to-end testing must be performed locally with your own credent
 - [`Eyevinn/mp4ff`](https://github.com/Eyevinn/mp4ff) (`v0.63.0`, MIT) — MP4 metadata parsing and container diagnostics.
 - [`wailsapp/go-webview2`](https://github.com/wailsapp/go-webview2) (`v1.0.23`, MIT) — pure-Go Windows WebView2 bindings.
 - [`zalando/go-keyring`](https://github.com/zalando/go-keyring) (`v0.2.8`, MIT) — cross-platform OS keyring access.
-- [`golang.org/x/net`](https://pkg.go.dev/golang.org/x/net) (`v0.63.0`, BSD-3-Clause) &amp; [`golang.org/x/sys`](https://pkg.go.dev/golang.org/x/sys) (`v0.50.0`, BSD-3-Clause) — SOCKS5 proxy and OS runtime helpers.
+- [`golang.org/x/image`](https://pkg.go.dev/golang.org/x/image) (BSD-3-Clause) — pure-Go BMP/TIFF/WebP decoding and high-quality image resizing.
+- [`golang.org/x/net`](https://pkg.go.dev/golang.org/x/net) (`v0.63.0`, BSD-3-Clause) &amp; [`golang.org/x/sys`](https://pkg.go.dev/golang.org/x/sys) (`v0.51.0`, BSD-3-Clause) — SOCKS5 proxy and OS runtime helpers.
 - System WebViews: Apple `WKWebView` (macOS) and Microsoft Edge `WebView2` (Windows).
 - App icon: original vector artwork at [`packaging/icon/icon.svg`](./packaging/icon/icon.svg).
 

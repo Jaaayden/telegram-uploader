@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="packaging/icon/icon-256.png" alt="Telegram 视频顺序上传器图标" width="96" height="96">
+  <img src="packaging/icon/icon-256.png" alt="Telegram Uploader 图标" width="96" height="96">
 </p>
 
-<h1 align="center">Telegram 视频顺序上传器</h1>
+<h1 align="center">Telegram Uploader</h1>
 
 <p align="center">
-  一个只做一件事的 macOS / Windows 桌面应用：把文件夹里的 MP4 放进持久化队列，<br>
-  通过 MTProto Bot 按顺序上传到 Telegram 频道——绕过 50&nbsp;MB 限制，支持断点续传、10 视频合并发送与自定义 Caption。
+  一个只做一件事的 macOS / Windows 桌面应用：把本地 MP4 视频和图片放进持久化队列，<br>
+  通过 MTProto Bot 按顺序上传到 Telegram 频道——绕过 50&nbsp;MB 限制，支持断点续传、单发或 2–10 项合并相册、相册图/原图切换与自定义 Caption。
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/main-dark.png">
-    <img src="docs/screenshots/main-light.png" alt="Telegram 视频顺序上传器主队列界面，展示已完成统计、实时上传进度与超限提示（内置演示数据）" width="900">
+    <img src="docs/screenshots/main-light.png" alt="Telegram Uploader 主队列界面，展示已完成统计、实时上传进度与超限提示（内置演示数据）" width="900">
   </picture>
   <br>
   <em>安全演示模式（<code>--demo</code>）下的主队列界面，自动跟随系统浅色 / 深色外观。</em>
@@ -47,7 +47,9 @@
 
 ## 为什么选它
 
-- **严格顺序与可选合并发送**：文件逐个按队列顺序上传，频道消息顺序与队列完全一致。默认每个视频单独一条消息（Caption 为去掉 `.mp4` 的文件名）；添加多个视频时也可选择最多 **10 个合并为一条媒体组**，默认按行列出文件名（超出 1024 UTF-16 字符自动截断）。
+- **严格顺序与灵活合并相册**：文件逐个按队列顺序上传，频道消息顺序与队列完全一致。默认每项单独一条消息（Caption 为去掉媒体扩展名的文件名）；添加多个文件时可选择合并发送（每组 **2–10 项**可选），也支持在队列中多选后**「合并为一组」**或**「拆分为单发」**。
+- **同时支持视频与图片（相册图 / 原图文件）**：支持 `.mp4` 视频以及 `.jpg/.jpeg/.png/.webp/.gif/.bmp/.tif/.tiff/.heic/.heif` 图片，候选弹窗与队列行均展示本地小缩略图。可在添加弹窗切换**相册图**（压缩大图/九宫格，可与视频混排在同一相册）或**原图文件**（无损直传，不受 10 MB/尺寸限制，自动与相册图/视频分组）。当选相册图遇到超 10 MB、宽高之和 > 10,000 px、长宽比 > 20:1、WebP 或 HEIC 时，弹窗提供三种处理：**自动旋正/缩放转为 JPG 相册图 / 改以原图文件 / 跳过受限图片**。
+  - **HEIC 跨平台支持**：macOS 调用系统自带 `/usr/bin/sips`；Windows 通过纯 Go COM 调用系统原生 **WIC**（`windowscodecs.dll`，零 CGO）——若 Windows 未安装 HEIF/HEVC 扩展，会自动标示并提示改以原图文件发送或跳过。
 - **只用 Bot 身份、绕过 50 MB 限制**：不登录个人手机号账号，直接通过 Telegram MTProto 上传（基于 `gotd/td`），不走云端 HTTP Bot API；连接后自动查询并显示当前 Bot 实际可用的单文件上限（通常约 2 GiB / 1.95 GiB）。
 - **中断不重复发送**：消息提交前的分片或连接异常自动重试 5 次（`2 / 5 / 10 / 20 / 40` 秒退避）并从已确认分片继续；恰好发生在提交消息阶段的中断标为**“待确认”**，由你检查频道后再决定，绝不盲目重发。
 - **持久化队列与灵活编辑**：支持拖入文件或文件夹、重复项提醒、拖动排序、统一模板 / 前后缀 / 查找替换批量编辑 Caption（支持 `{name}`、`{index}`、`{total}`）、跨卷安全移动（校验 SHA-256 后删源）、随时暂停 / 定时与关窗后台运行。
@@ -117,7 +119,7 @@ flowchart LR
 把下面这段提示词直接发给你的 AI 助手（Antigravity、Codex、Cursor 等）：
 
 ```text
-请按 https://github.com/Jaaayden/telegram-uploader/blob/main/docs/agent-setup.md 在本机安装并验证 Telegram Video Uploader（从最新正式 Release 下载对应平台安装包、校验 SHA256SUMS、处理首次运行提示，并执行安全的 --version / --demo 检查，不要索取或保存任何 Telegram 凭据）。
+请按 https://github.com/Jaaayden/telegram-uploader/blob/main/docs/agent-setup.md 在本机安装并验证 Telegram Uploader（从最新正式 Release 下载对应平台安装包、校验 SHA256SUMS、处理首次运行提示，并执行安全的 --version / --demo 检查，不要索取或保存任何 Telegram 凭据）。
 ```
 
 完整可执行剧本见 [`docs/agent-setup.md`](./docs/agent-setup.md)（英文版，含系统检测、校验、Gatekeeper / `/Applications` 提醒、WebView2 检查、排错与脱敏边界）。
@@ -128,17 +130,20 @@ flowchart LR
 
 | 平台 | 文件 | 最低系统与运行时 |
 | :--- | :--- | :--- |
-| macOS（Apple 芯片） | `TelegramVideoUploader-macos-arm64.zip` | macOS 12+（系统自带 `WKWebView`） |
-| macOS（Intel） | `TelegramVideoUploader-macos-x86_64.zip` | macOS 12+（系统自带 `WKWebView`） |
-| Windows（64 位） | `TelegramVideoUploader-windows-amd64.exe` | Windows 10 / 11 + Microsoft Edge WebView2 运行时（Win11 及已更新 Win10 自带；缺失时应用会提示微软官方地址） |
+| macOS（Apple 芯片） | `TelegramUploader-macos-arm64.zip` | macOS 12+（系统自带 `WKWebView`） |
+| macOS（Intel） | `TelegramUploader-macos-x86_64.zip` | macOS 12+（系统自带 `WKWebView`） |
+| Windows（64 位） | `TelegramUploader-windows-amd64.exe` | Windows 10 / 11 + Microsoft Edge WebView2 运行时（Win11 及已更新 Win10 自带；缺失时应用会提示微软官方地址） |
 | 校验文件 | `SHA256SUMS` | 核对下载文件完整性 |
 
-- `v*` 为正式版本；`nightly` 为按需通过 `workflow_dispatch`（勾选 `publish_nightly=true`）刷新的滚动预览版。应用内更新仅检查**正式版** `releases/latest`，启动后及每 24 小时检查一次（可在设置中关闭），若启用 `SOCKS5` 代理更新也会走代理；校验通过后暂存旧版本（macOS：`.TelegramVideoUploader.app.previous`；Windows：`*.exe.old`），新版本成功启动后自动清理。
+- `v*` 为正式版本；`nightly` 为按需通过 `workflow_dispatch`（勾选 `publish_nightly=true`）刷新的滚动预览版。应用内更新仅检查**正式版** `releases/latest`，启动后及每 24 小时检查一次（可在设置中关闭），若启用 `SOCKS5` 代理更新也会走代理；校验通过后暂存旧版本（macOS：`.TelegramUploader.app.previous`；Windows：`*.exe.old`），新版本成功启动后自动清理。
 - **自动更新边界**：上传进行中不能重启更新；macOS 请先拖到“应用程序”文件夹再打开（直接在“下载”目录会触发只读的 App Translocation 无法自更新）；安装目录不可写、开发构建或 `--demo` 模式均无法自动更新。
+
+> [!NOTE]
+> **从旧版 `TelegramVideoUploader`（≤ `v2026.12.1`）升级**：由于应用包名、可执行文件与 Release 资产已全面更名为 `TelegramUploader`，请先手动下载安装一次 `TelegramUploader` 并删除旧版应用。首次启动会自动迁移本地数据目录（`TelegramVideoUploader` → `TelegramUploader`）和系统凭据库（`telegram-video-uploader` → `telegram-uploader`；macOS 钥匙串可能会弹出 1 次授权确认，点“始终允许”即可）。后续版本恢复应用内一键自动更新。
 
 > [!IMPORTANT]
 > **首次打开提示**：应用目前没有 Apple 公证（macOS 为 ad-hoc 签名）和 Windows 代码签名。
-> - **macOS**：先把 `TelegramVideoUploader.app` 拖入“应用程序”，右键选择“打开”，或执行 `xattr -dr com.apple.quarantine /Applications/TelegramVideoUploader.app`。
+> - **macOS**：先把 `TelegramUploader.app` 拖入“应用程序”，右键选择“打开”，或执行 `xattr -dr com.apple.quarantine /Applications/TelegramUploader.app`。
 > - **Windows**：SmartScreen 若提示“未知发布者”，选择“更多信息 → 仍要运行”。
 
 ### 快速上手
@@ -202,10 +207,10 @@ flowchart LR
 
 ## 隐私、安全与可靠性
 
-- **本地数据目录**（目录 `0700`、文件 `0600`；开发/演示可用 `TVU_DATA_DIR` 覆盖）：
-  - **macOS**：`~/Library/Application Support/TelegramVideoUploader/`
-  - **Windows**：`%AppData%\TelegramVideoUploader\`
-- **凭据与会话保护**：`Bot Token`、`API Hash`、代理密码及 32 字节 Base64 `session_key` **只保存在系统凭据库**（`zalando/go-keyring`，服务名 `telegram-video-uploader`：macOS Keychain / Windows Credential Manager），绝不写入 JSON 文件。`telegram-session.enc` 使用 **AES-256-GCM** 加密（前置 nonce，原子写入 `0600`）。
+- **本地数据目录**（目录 `0700`、文件 `0600`；开发/演示可用 `TU_DATA_DIR` 覆盖，兼容读取 `TVU_DATA_DIR`）：
+  - **macOS**：`~/Library/Application Support/TelegramUploader/`（首次启动自动从 `TelegramVideoUploader/` 迁移）
+  - **Windows**：`%AppData%\TelegramUploader\`（首次启动自动从 `TelegramVideoUploader\` 迁移）
+- **凭据与会话保护**：`Bot Token`、`API Hash`、代理密码及 32 字节 Base64 `session_key` **只保存在系统凭据库**（`zalando/go-keyring`，服务名 `telegram-uploader`：macOS Keychain / Windows Credential Manager；首次启动自动从 `telegram-video-uploader` 迁移），绝不写入 JSON 文件。`telegram-session.enc` 使用 **AES-256-GCM** 加密（前置 nonce，原子写入 `0600`）。
 - **联网范围与遥测**：**零遥测、零统计、零日志自动上传**。常规桌面版不监听任何网络端口（界面从内存加载）。仅连接 Telegram MTProto 服务器（可选 `SOCKS5` 代理）和 GitHub API/Releases 检查更新（可关闭）。
 - **日志脱敏与隐私开关**：右上角“日志”面板支持关闭**持久化保存到磁盘（`app.log`）**开关，并可一键**清除日志**（同时清理界面与磁盘历史）。`app.log` 写入前对常见凭据格式（`api_hash`、`bot_token`、`password`、`secret`、`bearer` 与 Bot Token 格式）脱敏，但会记录**视频文件名**（不含目录）；`crash-<run-id>.log` 为 Go runtime 原样输出，**未经脱敏**，对外分享前请先检查。
 
@@ -246,13 +251,13 @@ Windows 上若出现无提示消失且无 Go 崩溃日志，请结合**可靠性
 
 | 现象 | 平台 | 方案 |
 | :--- | :--- | :--- |
-| 提示“无法验证开发者” | macOS | 拖入“应用程序”，右键 → “打开”，或执行 `xattr -dr com.apple.quarantine /Applications/TelegramVideoUploader.app`。 |
+| 提示“无法验证开发者” | macOS | 拖入“应用程序”，右键 → “打开”，或执行 `xattr -dr com.apple.quarantine /Applications/TelegramUploader.app`。 |
 | 更新提示只读 / 临时位置 | macOS | 不要直接在“下载”文件夹运行；先拖到 `/Applications` 再打开，或手动下载 zip 替换。 |
 | 缺少 Microsoft Edge WebView2 运行时 | Windows | 按弹窗中的微软官方地址安装 Evergreen WebView2 运行时后重启应用。 |
 | SmartScreen 提示“未知发布者” | Windows | 选择“更多信息 → 仍要运行”（当前无代码签名）。 |
 | 条目停在“待确认” | 全部 | 先去 Telegram 频道核对是否已发出，再点“已送达”“重新上传”或“跳过”。 |
 | 连接 Telegram 或检查更新超时 | 全部 | 在“设置 → Telegram 连接”启用 `SOCKS5` 代理；更新请求会自动复用同一代理。 |
-| 新版本无法打开想回退 | macOS / Windows | 把同目录下的旧版备份改回原名（macOS：`.TelegramVideoUploader.app.previous`；Windows：`*.exe.old`）。 |
+| 新版本无法打开想回退 | macOS / Windows | 把同目录下的旧版备份改回原名（macOS：`.TelegramUploader.app.previous`；Windows：`*.exe.old`）。 |
 | 为什么不支持个人账号登录吃 4 GB 上限？ | 全部 | 个人账号 Premium 不转移给 Bot，Telegram 目前也无 Premium Bot；只用 Bot 可降低个人号自动化风控风险。 |
 
 </details>
@@ -278,21 +283,21 @@ Windows 上若出现无提示消失且无 Go 崩溃日志，请结合**可靠性
 ```bash
 # macOS（在 Apple 芯片上加 GOARCH=amd64 可交叉构建 Intel 版本）
 ./scripts/build.sh
-open build/arm64/TelegramVideoUploader.app
+open build/arm64/TelegramUploader.app
 ```
 
 ```powershell
 # Windows PowerShell
 ./scripts/build.ps1
-./build/TelegramVideoUploader.exe
+./build/TelegramUploader.exe
 ```
 
 三种无需 Telegram 凭据的开发运行方式（使用临时目录，绝不碰真实队列、设置或凭据库）：
 
 ```bash
-go run ./cmd/tg-video-uploader --demo                           # 示例视频 + 模拟 Telegram
-go run ./cmd/tg-video-uploader --demo --dev-http 127.0.0.1:4599 # 浏览器调试（仅限回环地址，无鉴权）
-go run ./cmd/tg-video-uploader --smoke                          # 自检：开窗确认加载后退出
+go run ./cmd/telegram-uploader --demo                           # 示例视频与图片 + 模拟 Telegram
+go run ./cmd/telegram-uploader --demo --dev-http 127.0.0.1:4599 # 浏览器调试（仅限回环地址，无鉴权）
+go run ./cmd/telegram-uploader --smoke                          # 自检：开窗确认加载后退出
 ```
 
 </details>
@@ -330,7 +335,8 @@ go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 - [`Eyevinn/mp4ff`](https://github.com/Eyevinn/mp4ff)（`v0.63.0`，MIT）— MP4 元数据解析与尾部结构诊断。
 - [`wailsapp/go-webview2`](https://github.com/wailsapp/go-webview2)（`v1.0.23`，MIT）— 纯 Go Windows WebView2 绑定。
 - [`zalando/go-keyring`](https://github.com/zalando/go-keyring)（`v0.2.8`，MIT）— 跨平台系统凭据库集成。
-- [`golang.org/x/net`](https://pkg.go.dev/golang.org/x/net)（`v0.63.0`，BSD-3-Clause）与 [`golang.org/x/sys`](https://pkg.go.dev/golang.org/x/sys)（`v0.50.0`，BSD-3-Clause）— SOCKS5 代理与系统调用支持。
+- [`golang.org/x/image`](https://pkg.go.dev/golang.org/x/image)（BSD-3-Clause）— 纯 Go BMP/TIFF/WebP 解码与高质量图片缩放。
+- [`golang.org/x/net`](https://pkg.go.dev/golang.org/x/net)（`v0.63.0`，BSD-3-Clause）与 [`golang.org/x/sys`](https://pkg.go.dev/golang.org/x/sys)（`v0.51.0`，BSD-3-Clause）— SOCKS5 代理与系统调用支持。
 - 系统 WebView：Apple `WKWebView`（macOS）与 Microsoft Edge `WebView2`（Windows）。
 - 应用图标：仓库原创矢量图 [`packaging/icon/icon.svg`](./packaging/icon/icon.svg)。
 

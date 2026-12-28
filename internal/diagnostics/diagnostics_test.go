@@ -471,3 +471,10 @@ func TestClearAppLogsRemovesActiveAndRotatedFiles(t *testing.T) {
 		t.Fatalf("unexpected app.log content after clear: %s", text)
 	}
 }
+
+func TestRedactAPIHashAndBotURL(t *testing.T) {
+	got := redact("apihash=deadbeef123456 url=https://api.telegram.org/bot123456789:AAHxyzSecretTokenValue999999/getMe")
+	if strings.Contains(got, "deadbeef123456") || strings.Contains(got, "AAHxyzSecretTokenValue999999") {
+		t.Fatalf("secret leaked in redacted output: %q", got)
+	}
+}

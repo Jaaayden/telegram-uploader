@@ -1,4 +1,4 @@
-// Command tg-video-uploader is the desktop application.
+// Command telegram-uploader is the desktop application.
 package main
 
 import (
@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -18,6 +19,8 @@ import (
 	"github.com/Jaaayden/telegram-uploader/internal/credentials"
 	"github.com/Jaaayden/telegram-uploader/internal/demo"
 	"github.com/Jaaayden/telegram-uploader/internal/diagnostics"
+	"github.com/Jaaayden/telegram-uploader/internal/media"
+	"github.com/Jaaayden/telegram-uploader/internal/model"
 	"github.com/Jaaayden/telegram-uploader/internal/mover"
 	"github.com/Jaaayden/telegram-uploader/internal/platform"
 	"github.com/Jaaayden/telegram-uploader/internal/queue"
@@ -30,10 +33,10 @@ import (
 )
 
 const (
-	windowTitle = "Telegram 视频顺序上传器"
+	windowTitle = "Telegram Uploader"
 	// singleInstanceName identifies the running application for a second
 	// launch, which shows the first one's window instead of starting again.
-	singleInstanceName = "TelegramVideoUploader"
+	singleInstanceName = "TelegramUploader"
 )
 
 type options struct {
@@ -48,7 +51,7 @@ type options struct {
 func main() {
 	var opts options
 	flag.BoolVar(&opts.version, "version", false, "print the version and exit")
-	flag.BoolVar(&opts.demo, "demo", false, "run with sample videos and a simulated Telegram (no credentials, no network)")
+	flag.BoolVar(&opts.demo, "demo", false, "run with sample media and a simulated Telegram (no credentials, no network)")
 	flag.BoolVar(&opts.smoke, "smoke", false, "self-test: open the window in demo mode, check that the interface loads, exit")
 	flag.BoolVar(&opts.debug, "debug", false, "enable the web inspector")
 	flag.StringVar(&opts.devHTTP, "dev-http", "", "development only: serve the interface on this loopback address instead of opening a window")
@@ -76,7 +79,7 @@ func run(opts options) int {
 	}
 	if opts.demo {
 		// Never touch the real queue, settings or keychain in demo mode.
-		directory, err := os.MkdirTemp("", "tvu-demo-*")
+		directory, err := os.MkdirTemp("", "tu-demo-*")
 		if err != nil {
 			return fatal("创建演示目录失败", err)
 		}
@@ -115,6 +118,23 @@ func run(opts options) int {
 
 	controller := coreapp.NewController(queue.NewStore(paths.Queue), mover.New())
 	var notices []string
+	secrets := credentials.NewStore()
+	if !opts.demo {
+		marker := filepath.Join(paths.Root, ".credentials-migrated")
+		if _, statErr := os.Stat(marker); errors.Is(statErr, os.ErrNotExist) {
+			migrated, migErr := secrets.MigrateLegacy()
+			if migErr != nil {
+				_ = diagnostics.LogError(migErr, "legacy_credentials_migrate_failed")
+				notices = append(notices, "未能从旧版钥匙串自动迁移凭据："+migErr.Error()+"（如仍需使用请重新填写并保存）")
+			} else {
+				if migrated {
+					_ = diagnostics.Logf("legacy_credentials_migrated=true")
+				}
+				_ = os.WriteFile(marker, []byte("1\n"), 0o600)
+			}
+		}
+		go cleanupStaleTempImages()
+	}
 	if err := controller.Load(); err != nil {
 		// The interface can still start; the message contains no credentials.
 		_ = diagnostics.LogError(err, "queue_load_failed")
@@ -127,7 +147,7 @@ func run(opts options) int {
 	serviceOptions := service.Options{
 		Controller: controller,
 		Paths:      paths,
-		Secrets:    credentials.NewStore(),
+		Secrets:    secrets,
 		Host:       host,
 		Notices:    notices,
 		Updater: &update.Updater{
@@ -281,6 +301,9 @@ func (h *desktopHost) PickFolder(title string) (string, error) {
 	if h.headless {
 		// A browser cannot show a native folder chooser; development mode
 		// uses the demo folder or an explicit override.
+		if folder := os.Getenv("TU_DEV_FOLDER"); folder != "" {
+			return folder, nil
+		}
 		if folder := os.Getenv("TVU_DEV_FOLDER"); folder != "" {
 			return folder, nil
 		}
@@ -292,11 +315,18 @@ func (h *desktopHost) PickFolder(title string) (string, error) {
 func (h *desktopHost) PickFiles(title string) ([]string, error) {
 	if h.headless {
 		// As above: development mode offers the demo folder's files.
-		entries, err := filepath.Glob(filepath.Join(h.demoFolder, "*.mp4"))
 		if h.demoFolder == "" {
 			return nil, nil
 		}
-		return entries, err
+		scanned, err := scanner.Scan(h.demoFolder, 0)
+		if err != nil {
+			return nil, err
+		}
+		entries := make([]string, len(scanned))
+		for i, job := range scanned {
+			entries[i] = job.Path
+		}
+		return entries, nil
 	}
 	return shell.PickFiles(title)
 }
@@ -317,7 +347,7 @@ func (h *desktopHost) Quit() {
 // seedDemo fills the queue with sample videos and returns a second folder for
 // the "add folder" flow.
 func seedDemo(controller *coreapp.Controller, paths coreapp.Paths) (string, error) {
-	videos := filepath.Join(filepath.Dir(paths.Root), "课程视频")
+	videos := filepath.Join(filepath.Dir(paths.Root), "课程素材")
 	extras := filepath.Join(filepath.Dir(paths.Root), "番外")
 	if err := demo.WriteSamples(videos, demo.QueueSamples); err != nil {
 		return "", err
@@ -328,6 +358,13 @@ func seedDemo(controller *coreapp.Controller, paths coreapp.Paths) (string, erro
 	jobs, err := scanner.Scan(videos, demo.MaxUploadBytes)
 	if err != nil {
 		return "", err
+	}
+	for i := range jobs {
+		if jobs[i].EffectiveMediaKind() == model.MediaImage {
+			if meta, inspectErr := media.InspectImage(jobs[i].Path); inspectErr == nil {
+				jobs[i].ImageMetadata = meta
+			}
+		}
 	}
 	if _, err := controller.AddJobs(jobs); err != nil {
 		return "", err
@@ -424,6 +461,28 @@ func (s *smokeCheck) handle(method string, params json.RawMessage) bool {
 		}
 	})
 	return true
+}
+
+func cleanupStaleTempImages() {
+	entries, err := os.ReadDir(os.TempDir())
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-time.Hour)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, "tu-photo-") && !strings.HasPrefix(name, "tu-heic-") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(os.TempDir(), name))
+	}
 }
 
 func (s *smokeCheck) exitCode() int {

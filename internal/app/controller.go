@@ -93,6 +93,11 @@ type activeJobState struct {
 	retryWait bool
 }
 
+type lookaheadEntry struct {
+	jobID  string
+	cancel context.CancelFunc
+}
+
 type Controller struct {
 	mu        sync.RWMutex
 	persistMu sync.Mutex
@@ -130,7 +135,8 @@ type Controller struct {
 	interruptAttempt   uint64
 	activeJobs         map[string]*activeJobState
 	cancelledJobs      map[string]struct{}
-	lookaheadCancel    context.CancelFunc
+	lookaheadSeq       uint64
+	lookaheads         map[uint64]lookaheadEntry
 	allCancel          context.CancelFunc
 	runDone            chan struct{}
 	cancelJobID        string
@@ -174,6 +180,7 @@ func NewController(store QueueStore, fileMover *mover.Mover) *Controller {
 		progressUpdates:   make(chan ProgressUpdate, 8),
 		activeJobs:        make(map[string]*activeJobState),
 		cancelledJobs:     make(map[string]struct{}),
+		lookaheads:        make(map[uint64]lookaheadEntry),
 		pendingRemoval:    make(map[string]struct{}),
 		uploadRetryDelays: append([]time.Duration(nil), defaultUploadRetryDelays...),
 		uploadRetryWait:   waitForUploadRetry,
@@ -271,6 +278,9 @@ func (c *Controller) Load() error {
 		return err
 	}
 	changed := reconcileMovingJobs(jobs)
+	if changed {
+		cleanupSingleMemberEditableGroups(jobs, nil)
+	}
 	if reindexJobs(jobs) {
 		changed = true
 	}
@@ -321,6 +331,9 @@ func reconcileMovingJobs(jobs []model.Job) bool {
 			job.Path = job.MoveDestination
 			job.MoveDestination = ""
 			job.MoveFromState = ""
+			job.GroupID = ""
+			job.Staged = nil
+			clearResume(job)
 			job.Error = ""
 		case sourceExists && destinationExists:
 			job.State = restoreState
@@ -493,11 +506,7 @@ func (c *Controller) syncActiveSummaryLocked() {
 	c.retryWaitActive = retryWait
 }
 
-func (c *Controller) setLookaheadCancel(cancel context.CancelFunc) {
-	c.mu.Lock()
-	c.lookaheadCancel = cancel
-	c.mu.Unlock()
-}
+// (removed legacy single-slot setLookaheadCancel; managed via registerLookahead/detachLookahead)
 
 func (c *Controller) isActiveLocked(id string) bool {
 	if id == "" {

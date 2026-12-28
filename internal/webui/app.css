@@ -185,9 +185,24 @@ svg { width: 16px; height: 16px; fill: currentColor; flex: none; }
 .list-spacer { position: relative; }
 .row-item {
   position: absolute; left: 0; right: 0; height: var(--row);
-  display: grid; grid-template-columns: 32px 20px 30px minmax(0, 1fr) auto; align-items: center; gap: 0 6px;
+  display: grid; grid-template-columns: 32px 20px 28px 40px minmax(0, 1fr) auto; align-items: center; gap: 0 6px;
   padding: 0 12px 0 6px; border-bottom: 1px solid var(--border);
 }
+.row-thumb, .cand-thumb {
+  width: 36px; height: 36px; border-radius: 6px; overflow: hidden;
+  display: grid; place-items: center; flex: none;
+  background: var(--surface-2); border: 1px solid var(--border); color: var(--text-3);
+}
+.row-thumb img, .cand-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.row-thumb svg, .cand-thumb svg { width: 16px; height: 16px; }
+.media-badge {
+  flex: none; padding: 1px 5px; border-radius: 4px;
+  font-size: 10.5px; font-weight: 600; line-height: 1.4;
+  background: var(--surface-2); color: var(--text-2);
+}
+.media-badge.is-photo { background: var(--accent-soft); color: var(--accent); }
+.media-badge.is-doc { background: var(--warn-soft); color: var(--warn); }
+.media-badge.is-video { background: var(--surface-2); color: var(--text-2); }
 .row-item:hover { background: var(--surface-2); }
 .row-item.selected { background: var(--accent-soft); }
 .row-item.dragging { opacity: .45; }
@@ -213,7 +228,7 @@ body.reordering, body.reordering * { cursor: grabbing !important; }
 .row-meta { display: flex; align-items: center; gap: 8px; margin-top: 2px; color: var(--text-2); font-size: 12px; min-width: 0; }
 .row-status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row-size { flex: none; color: var(--text-3); font-variant-numeric: tabular-nums; }
-.row-bar { flex: 1; max-width: 220px; height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; }
+.row-bar { flex: 1; min-width: 48px; max-width: 220px; height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; }
 .row-bar > i { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
 .row-actions { display: flex; gap: 4px; }
 .tone-accent .row-status { color: var(--accent); font-weight: 500; }
@@ -319,18 +334,29 @@ body.reordering, body.reordering * { cursor: grabbing !important; }
   user-select: all; -webkit-user-select: all; word-break: break-all;
 }
 .cand-list {
-  flex: 0 1 auto; min-height: 0; overflow-y: auto; margin-top: 10px;
+  flex: 0 1 auto; min-height: 120px; overflow-y: auto; margin-top: 10px;
   border: 1px solid var(--border); border-radius: 9px;
 }
 .cand-list.many { min-height: 140px; }
 .cand {
-  display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; align-items: center; gap: 8px;
+  display: grid; grid-template-columns: 22px 38px minmax(0, 1fr); align-items: center; gap: 8px;
   padding: 7px 10px; border-bottom: 1px solid var(--border); color: var(--text);
-  content-visibility: auto; contain-intrinsic-size: auto 33px;
+  content-visibility: auto; contain-intrinsic-size: auto 56px;
 }
 .cand:last-child { border-bottom: 0; }
-.cand .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cand .meta { color: var(--text-3); font-size: 12px; white-space: nowrap; }
+.cand-body { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.cand .name { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cand .name-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.merge-size-wrap { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text-2); }
+.merge-size-select {
+  height: 26px; padding: 0 6px; border-radius: 7px;
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
+  font: inherit; font-size: 12px;
+}
+.img-opts-box { margin-top: 10px; padding: 10px 12px; border-radius: 9px; background: var(--surface-2); display: flex; flex-direction: column; gap: 8px; }
+.img-opts-sub { padding-top: 6px; border-top: 1px solid var(--border); }
+.img-opts-box .hint { color: var(--text-2); }
+.cand .meta { color: var(--text-3); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cand.off .name { color: var(--text-3); }
 .cand .meta.warn { color: var(--warn); }
 .quick { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 4px; }

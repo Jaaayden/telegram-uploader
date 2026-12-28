@@ -47,7 +47,7 @@ func (u *Updater) CanInstall() error {
 	return err
 }
 
-func (u *Updater) locate() (target, error) {
+func (u *Updater) locatePath() (target, error) {
 	goos, goarch := u.platform()
 	if AssetNameFor(goos, goarch) == "" {
 		return target{}, fmt.Errorf("%w：没有适用于 %s/%s 的安装包", ErrNotInstallable, goos, goarch)
@@ -68,24 +68,32 @@ func (u *Updater) locate() (target, error) {
 			return target{}, fmt.Errorf("%w：请先把应用拖到“应用程序”文件夹，再从那里打开", ErrNotInstallable)
 		}
 		parent := filepath.Dir(bundle)
-		if err := checkWritable(parent); err != nil {
-			return target{}, fmt.Errorf("%w：没有 %s 的写入权限", ErrNotInstallable, parent)
-		}
 		return target{
 			path:     bundle,
 			previous: filepath.Join(parent, "."+filepath.Base(bundle)+".previous"),
 			bundle:   true,
 		}, nil
 	}
-	dir := filepath.Dir(exe)
-	if err := checkWritable(dir); err != nil {
-		return target{}, fmt.Errorf("%w：没有 %s 的写入权限，请把程序放到可写的文件夹", ErrNotInstallable, dir)
-	}
 	return target{path: exe, previous: exe + ".old"}, nil
 }
 
+func (u *Updater) locate() (target, error) {
+	dest, err := u.locatePath()
+	if err != nil {
+		return target{}, err
+	}
+	parent := filepath.Dir(dest.path)
+	if err := checkWritable(parent); err != nil {
+		if dest.bundle {
+			return target{}, fmt.Errorf("%w：没有 %s 的写入权限", ErrNotInstallable, parent)
+		}
+		return target{}, fmt.Errorf("%w：没有 %s 的写入权限，请把程序放到可写的文件夹", ErrNotInstallable, parent)
+	}
+	return dest, nil
+}
+
 func checkWritable(dir string) error {
-	probe, err := os.CreateTemp(dir, ".tvu-write-test-*")
+	probe, err := os.CreateTemp(dir, ".tu-write-test-*")
 	if err != nil {
 		return err
 	}
@@ -151,13 +159,18 @@ func (u *Updater) Install(staged string) (*Installed, error) {
 // CleanupPrevious deletes the version kept by the last Install. Call it once
 // the new version has started successfully.
 func (u *Updater) CleanupPrevious() {
-	destination, err := u.locate()
+	destination, err := u.locatePath()
 	if err != nil {
 		return
 	}
-	_ = os.RemoveAll(destination.previous)
+	if _, err := os.Lstat(destination.previous); err == nil {
+		_ = os.RemoveAll(destination.previous)
+	}
 	if !destination.bundle {
-		_ = os.Remove(destination.path + ".new")
+		newPath := destination.path + ".new"
+		if _, err := os.Lstat(newPath); err == nil {
+			_ = os.Remove(newPath)
+		}
 	}
 }
 
@@ -191,7 +204,7 @@ func extractBundle(archive, parent string) (string, func(), error) {
 		return "", nil, fmt.Errorf("无法打开更新包：%w", err)
 	}
 	defer reader.Close()
-	workDir, err := os.MkdirTemp(parent, ".tvu-update-*")
+	workDir, err := os.MkdirTemp(parent, ".tu-update-*")
 	if err != nil {
 		return "", nil, err
 	}

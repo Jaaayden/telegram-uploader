@@ -289,7 +289,7 @@ func TestAddMergedJobsChunkingAndOversize(t *testing.T) {
 		}
 	})
 
-	t.Run("oversize excluded from grouping", func(t *testing.T) {
+	t.Run("oversize excluded from grouping and breaks run for contiguity", func(t *testing.T) {
 		jobs, _ := fixtureJobs(t, makeSpecs(3))
 		jobs[1].State = model.JobOversize
 		controller := NewController(&memoryQueueStore{}, nil)
@@ -297,15 +297,12 @@ func TestAddMergedJobsChunkingAndOversize(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AddMergedJobs() error = %v", err)
 		}
-		if res.Added != 3 || res.Groups != 1 || res.Singles != 0 {
-			t.Fatalf("AddResult = %+v, want {Added:3 Groups:1 Singles:0}", res)
+		if res.Added != 3 || res.Groups != 0 || res.Singles != 2 {
+			t.Fatalf("AddResult = %+v, want {Added:3 Groups:0 Singles:2}", res)
 		}
 		got := controller.Snapshot().Jobs
-		if got[1].GroupID != "" {
-			t.Fatalf("oversize job got GroupID %q", got[1].GroupID)
-		}
-		if got[0].GroupID == "" || got[0].GroupID != got[2].GroupID {
-			t.Fatalf("eligible jobs not grouped together: %q vs %q", got[0].GroupID, got[2].GroupID)
+		if got[0].GroupID != "" || got[1].GroupID != "" || got[2].GroupID != "" {
+			t.Fatalf("oversize must break run so no non-contiguous group forms: %q, %q, %q", got[0].GroupID, got[1].GroupID, got[2].GroupID)
 		}
 	})
 }

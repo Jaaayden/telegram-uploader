@@ -26,6 +26,7 @@ func TestScanPathsMixesFilesAndFoldersWithoutDuplicates(t *testing.T) {
 	writeFile(t, filepath.Join(root, "a", "nested", "deep.mp4"), 10)
 	writeFile(t, filepath.Join(root, "b", "clip.MP4"), 30)
 	writeFile(t, filepath.Join(root, "b", "cover.jpg"), 10)
+	writeFile(t, filepath.Join(root, "b", "doc.pdf"), 10)
 
 	result, err := ScanPaths([]string{
 		filepath.Join(root, "b", "clip.MP4"),
@@ -33,6 +34,7 @@ func TestScanPathsMixesFilesAndFoldersWithoutDuplicates(t *testing.T) {
 		filepath.Join(root, "a", "2.mp4"), // already covered by its folder
 		filepath.Join(root, "b", "clip.MP4"),
 		filepath.Join(root, "b", "cover.jpg"),
+		filepath.Join(root, "b", "doc.pdf"),
 		filepath.Join(root, "missing.mp4"),
 		"  ",
 	}, 20)
@@ -43,7 +45,7 @@ func TestScanPathsMixesFilesAndFoldersWithoutDuplicates(t *testing.T) {
 	for _, job := range result.Jobs {
 		names = append(names, job.Name)
 	}
-	want := []string{"2.mp4", "10.mp4", "clip.MP4"}
+	want := []string{"2.mp4", "10.mp4", "clip.MP4", "cover.jpg"}
 	if len(names) != len(want) {
 		t.Fatalf("jobs = %v, want %v", names, want)
 	}
@@ -52,8 +54,14 @@ func TestScanPathsMixesFilesAndFoldersWithoutDuplicates(t *testing.T) {
 			t.Fatalf("jobs = %v, want %v (folder order, then natural name order)", names, want)
 		}
 	}
+	if result.Jobs[3].MediaKind != model.MediaImage || result.Jobs[3].ImageSendMode != model.ImageSendPhoto {
+		t.Fatalf("expected cover.jpg to be image/photo, got %+v", result.Jobs[3])
+	}
+	if result.Jobs[0].MediaKind != model.MediaVideo {
+		t.Fatalf("expected 2.mp4 to be video, got %+v", result.Jobs[0])
+	}
 	if result.Ignored != 2 {
-		t.Fatalf("ignored = %d, want 2 (the jpg and the missing file)", result.Ignored)
+		t.Fatalf("ignored = %d, want 2 (the pdf and the missing file)", result.Ignored)
 	}
 	if result.Jobs[2].State != model.JobOversize || result.Jobs[0].State != model.JobQueued {
 		t.Fatal("the size limit must mark only the larger file as oversize")
@@ -81,5 +89,36 @@ func TestScanPathsIgnoresSymlinks(t *testing.T) {
 	}
 	if len(result.Jobs) != 0 || result.Ignored != 1 {
 		t.Fatalf("a symlink must be ignored: %+v", result)
+	}
+}
+
+func TestScanSkipsAppleDoubleFiles(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "._IMG_0001.JPG"), 4096)
+	writeFile(t, filepath.Join(dir, "._clip.mp4"), 4096)
+	writeFile(t, filepath.Join(dir, "IMG_0001.JPG"), 128)
+	jobs, err := Scan(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 || jobs[0].Name != "IMG_0001.JPG" {
+		t.Fatalf("expected only IMG_0001.JPG, got %+v", jobs)
+	}
+}
+
+func TestScanPathsPreservesTrailingSpaceAndDedupsSameFile(t *testing.T) {
+	root := t.TempDir()
+	spacedDir := filepath.Join(root, "album ")
+	if err := os.MkdirAll(spacedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(spacedDir, "photo.jpg")
+	writeFile(t, file, 64)
+	res, err := ScanPaths([]string{spacedDir, file}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Jobs) != 1 || res.Jobs[0].Name != "photo.jpg" {
+		t.Fatalf("expected 1 deduped job from spaced dir, got %+v", res)
 	}
 }

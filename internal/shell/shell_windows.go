@@ -165,7 +165,21 @@ func (w *windowsWindow) dispatch(fn func()) {
 	w.dispatchLock.Lock()
 	w.dispatchList = append(w.dispatchList, fn)
 	w.dispatchLock.Unlock()
+	if w.hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(w.hwnd, wmApp, 0, 0)
+		return
+	}
 	_, _, _ = procPostThreadMessageW.Call(w.thread, wmApp, 0, 0)
+}
+
+func (w *windowsWindow) drainDispatch() {
+	w.dispatchLock.Lock()
+	pending := w.dispatchList
+	w.dispatchList = nil
+	w.dispatchLock.Unlock()
+	for _, fn := range pending {
+		fn()
+	}
 }
 
 // report passes a WebView2 error to the application. A repeated harmless
@@ -255,6 +269,8 @@ func windowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case wmTray:
 		w.handleTray(lParam)
+	case wmApp:
+		w.drainDispatch()
 	case wmCommand:
 		w.handleCommand(wParam & 0xffff)
 	case wmMove, wmMoving:
@@ -504,13 +520,7 @@ func Run(options Options) error {
 			return nil
 		}
 		if msg.hwnd == 0 && msg.message == wmApp {
-			w.dispatchLock.Lock()
-			pending := w.dispatchList
-			w.dispatchList = nil
-			w.dispatchLock.Unlock()
-			for _, fn := range pending {
-				fn()
-			}
+			w.drainDispatch()
 			continue
 		}
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
@@ -562,10 +572,11 @@ const (
 
 type comObject struct{ vtbl *[32]uintptr }
 
-func (o *comObject) call(slot int, args ...uintptr) uint32 {
-	all := append([]uintptr{uintptr(unsafe.Pointer(o))}, args...)
-	result, _, _ := syscall.SyscallN(o.vtbl[slot], all...)
-	return uint32(result)
+func comRelease(o *comObject) {
+	if o == nil {
+		return
+	}
+	_, _, _ = syscall.SyscallN(o.vtbl[vtblRelease], uintptr(unsafe.Pointer(o)))
 }
 
 func failed(hresult uint32) bool { return hresult&0x80000000 != 0 }
@@ -585,9 +596,9 @@ func PickFolder(title string) (string, error) {
 	return paths[0], nil
 }
 
-// PickFiles shows the system file chooser for one or more MP4 files and
-// returns an empty list when the user cancels. It must not be called from the
-// UI thread.
+// PickFiles shows the system file chooser for supported video and image files
+// and returns an empty list when the user cancels. It must not be called from
+// the UI thread.
 func PickFiles(title string) ([]string, error) {
 	return runDialog(title, false)
 }
@@ -611,7 +622,13 @@ func runDialog(title string, folder bool) ([]string, error) {
 
 func itemPath(item *comObject) string {
 	var name *uint16
-	if failed(item.call(vtblItemGetDisplayName, sigdnFileSysPath, uintptr(unsafe.Pointer(&name)))) || name == nil {
+	hr, _, _ := syscall.SyscallN(
+		item.vtbl[vtblItemGetDisplayName],
+		uintptr(unsafe.Pointer(item)),
+		sigdnFileSysPath,
+		uintptr(unsafe.Pointer(&name)),
+	)
+	if failed(uint32(hr)) || name == nil {
 		return ""
 	}
 	defer procCoTaskMemFree.Call(uintptr(unsafe.Pointer(name)))
@@ -634,10 +651,15 @@ func dialogOnThread(title string, folder bool) ([]string, error) {
 	if failed(uint32(hresult)) || dialog == nil {
 		return nil, unavailable
 	}
-	defer dialog.call(vtblRelease)
+	defer comRelease(dialog)
 
 	var flags uint32
-	if failed(dialog.call(vtblGetOptions, uintptr(unsafe.Pointer(&flags)))) {
+	hrRaw, _, _ := syscall.SyscallN(
+		dialog.vtbl[vtblGetOptions],
+		uintptr(unsafe.Pointer(dialog)),
+		uintptr(unsafe.Pointer(&flags)),
+	)
+	if failed(uint32(hrRaw)) {
 		return nil, unavailable
 	}
 	flags |= fosForceFileSystem | fosPathMustExist
@@ -645,19 +667,53 @@ func dialogOnThread(title string, folder bool) ([]string, error) {
 		flags |= fosPickFolders
 	} else {
 		flags |= fosAllowMultiSelect | fosFileMustExist
-		name, _ := windows.UTF16PtrFromString("MP4 视频 (*.mp4)")
-		spec, _ := windows.UTF16PtrFromString("*.mp4")
-		filters := [1]filterSpec{{name, spec}}
-		dialog.call(vtblSetFileTypes, 1, uintptr(unsafe.Pointer(&filters[0])))
+		allName, _ := windows.UTF16PtrFromString("支持的媒体文件 (*.mp4;*.jpg;*.jpeg;*.png;*.webp;*.gif;*.bmp;*.tif;*.tiff;*.heic;*.heif)")
+		allSpec, _ := windows.UTF16PtrFromString("*.mp4;*.jpg;*.jpeg;*.png;*.webp;*.gif;*.bmp;*.tif;*.tiff;*.heic;*.heif")
+		imgName, _ := windows.UTF16PtrFromString("图片文件 (*.jpg;*.jpeg;*.png;*.webp;*.gif;*.bmp;*.tif;*.tiff;*.heic;*.heif)")
+		imgSpec, _ := windows.UTF16PtrFromString("*.jpg;*.jpeg;*.png;*.webp;*.gif;*.bmp;*.tif;*.tiff;*.heic;*.heif")
+		vidName, _ := windows.UTF16PtrFromString("MP4 视频 (*.mp4)")
+		vidSpec, _ := windows.UTF16PtrFromString("*.mp4")
+		filters := [3]filterSpec{
+			{allName, allSpec},
+			{imgName, imgSpec},
+			{vidName, vidSpec},
+		}
+		_, _, _ = syscall.SyscallN(
+			dialog.vtbl[vtblSetFileTypes],
+			uintptr(unsafe.Pointer(dialog)),
+			uintptr(len(filters)),
+			uintptr(unsafe.Pointer(&filters[0])),
+		)
 		runtime.KeepAlive(filters)
+		runtime.KeepAlive(allName)
+		runtime.KeepAlive(allSpec)
+		runtime.KeepAlive(imgName)
+		runtime.KeepAlive(imgSpec)
+		runtime.KeepAlive(vidName)
+		runtime.KeepAlive(vidSpec)
 	}
-	if failed(dialog.call(vtblSetOptions, uintptr(flags))) {
+	hrRaw, _, _ = syscall.SyscallN(
+		dialog.vtbl[vtblSetOptions],
+		uintptr(unsafe.Pointer(dialog)),
+		uintptr(flags),
+	)
+	if failed(uint32(hrRaw)) {
 		return nil, unavailable
 	}
 	if titlePtr, err := windows.UTF16PtrFromString(title); err == nil {
-		dialog.call(vtblSetTitle, uintptr(unsafe.Pointer(titlePtr)))
+		_, _, _ = syscall.SyscallN(
+			dialog.vtbl[vtblSetTitle],
+			uintptr(unsafe.Pointer(dialog)),
+			uintptr(unsafe.Pointer(titlePtr)),
+		)
+		runtime.KeepAlive(titlePtr)
 	}
-	switch shown := dialog.call(vtblShow, mainWindow.Load()); {
+	shownRaw, _, _ := syscall.SyscallN(
+		dialog.vtbl[vtblShow],
+		uintptr(unsafe.Pointer(dialog)),
+		mainWindow.Load(),
+	)
+	switch shown := uint32(shownRaw); {
 	case shown == hresultCancelled:
 		return nil, nil
 	case failed(shown):
@@ -666,10 +722,15 @@ func dialogOnThread(title string, folder bool) ([]string, error) {
 
 	if folder {
 		var item *comObject
-		if failed(dialog.call(vtblGetResult, uintptr(unsafe.Pointer(&item)))) || item == nil {
+		hrRaw, _, _ = syscall.SyscallN(
+			dialog.vtbl[vtblGetResult],
+			uintptr(unsafe.Pointer(dialog)),
+			uintptr(unsafe.Pointer(&item)),
+		)
+		if failed(uint32(hrRaw)) || item == nil {
 			return nil, unavailable
 		}
-		defer item.call(vtblRelease)
+		defer comRelease(item)
 		if path := itemPath(item); path != "" {
 			return []string{path}, nil
 		}
@@ -677,24 +738,40 @@ func dialogOnThread(title string, folder bool) ([]string, error) {
 	}
 
 	var items *comObject
-	if failed(dialog.call(vtblGetResults, uintptr(unsafe.Pointer(&items)))) || items == nil {
+	hrRaw, _, _ = syscall.SyscallN(
+		dialog.vtbl[vtblGetResults],
+		uintptr(unsafe.Pointer(dialog)),
+		uintptr(unsafe.Pointer(&items)),
+	)
+	if failed(uint32(hrRaw)) || items == nil {
 		return nil, unavailable
 	}
-	defer items.call(vtblRelease)
+	defer comRelease(items)
 	var count uint32
-	if failed(items.call(vtblArrayGetCount, uintptr(unsafe.Pointer(&count)))) {
+	hrRaw, _, _ = syscall.SyscallN(
+		items.vtbl[vtblArrayGetCount],
+		uintptr(unsafe.Pointer(items)),
+		uintptr(unsafe.Pointer(&count)),
+	)
+	if failed(uint32(hrRaw)) {
 		return nil, unavailable
 	}
 	paths := make([]string, 0, count)
 	for index := uint32(0); index < count; index++ {
 		var item *comObject
-		if failed(items.call(vtblArrayGetItemAt, uintptr(index), uintptr(unsafe.Pointer(&item)))) || item == nil {
+		hrRaw, _, _ = syscall.SyscallN(
+			items.vtbl[vtblArrayGetItemAt],
+			uintptr(unsafe.Pointer(items)),
+			uintptr(index),
+			uintptr(unsafe.Pointer(&item)),
+		)
+		if failed(uint32(hrRaw)) || item == nil {
 			continue
 		}
 		if path := itemPath(item); path != "" {
 			paths = append(paths, path)
 		}
-		item.call(vtblRelease)
+		comRelease(item)
 	}
 	return paths, nil
 }

@@ -15,7 +15,7 @@ import (
 func testStore(t *testing.T) *Store {
 	t.Helper()
 	keyring.MockInit()
-	return NewStore("telegram-video-uploader-test-" + t.Name())
+	return NewStore("telegram-uploader-test-" + t.Name())
 }
 
 func TestStoreSecrets(t *testing.T) {
@@ -78,7 +78,7 @@ func TestStoreSecrets(t *testing.T) {
 
 func TestStoreWrapsUnavailableKeyring(t *testing.T) {
 	keyring.MockInitWithError(errors.New("backend unavailable"))
-	store := NewStore("telegram-video-uploader-unavailable-test")
+	store := NewStore("telegram-uploader-unavailable-test")
 
 	if _, err := store.GetBotToken(); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("get with unavailable keyring error = %v, want ErrUnavailable", err)
@@ -220,6 +220,60 @@ func TestSessionFileInPlaceEncryptionDoesNotLeavePlaintext(t *testing.T) {
 	}
 	if !bytes.Equal(decrypted, plaintext) {
 		t.Fatalf("in-place roundtrip = %q, want %q", decrypted, plaintext)
+	}
+}
+
+func TestMigrateFromService(t *testing.T) {
+	keyring.MockInit()
+	legacyName := "telegram-video-uploader-mig-legacy"
+	newName := "telegram-uploader-mig-new"
+	legacy := NewStore(legacyName)
+	next := NewStore(newName)
+
+	if err := legacy.SetBotToken("123:legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.SetAPIHash("hash-legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.SetProxyPassword("proxy-legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := keyring.Set(legacyName, sessionKeyKey, "c2Vzc2lvbi1rZXk="); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate one key in the new store; migration must not overwrite it.
+	if err := next.SetAPIHash("hash-new"); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := next.migrateFromService(legacyName)
+	if err != nil {
+		t.Fatalf("migrateFromService: %v", err)
+	}
+	if !migrated {
+		t.Fatal("expected migrated = true")
+	}
+	if got, err := next.GetBotToken(); err != nil || got != "123:legacy" {
+		t.Fatalf("bot token = %q, %v", got, err)
+	}
+	if got, err := next.GetAPIHash(); err != nil || got != "hash-new" {
+		t.Fatalf("api hash should stay hash-new, got %q, %v", got, err)
+	}
+	if got, err := next.GetProxyPassword(); err != nil || got != "proxy-legacy" {
+		t.Fatalf("proxy password = %q, %v", got, err)
+	}
+	if got, err := keyring.Get(newName, sessionKeyKey); err != nil || got != "c2Vzc2lvbi1rZXk=" {
+		t.Fatalf("session key = %q, %v", got, err)
+	}
+	// Legacy entries remain untouched for rollback safety.
+	if got, err := legacy.GetBotToken(); err != nil || got != "123:legacy" {
+		t.Fatalf("legacy bot token lost: %q, %v", got, err)
+	}
+	// Running again is an idempotent no-op.
+	migrated2, err := next.migrateFromService(legacyName)
+	if err != nil || migrated2 {
+		t.Fatalf("second migrate = (%t, %v), want (false, nil)", migrated2, err)
 	}
 }
 

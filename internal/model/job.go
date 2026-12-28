@@ -20,6 +20,48 @@ const (
 	JobInterrupted JobState = "interrupted"
 )
 
+// MediaKind distinguishes uploaded video files from image files.
+// Empty string defaults to MediaVideo for backward compatibility with older
+// persisted queues.
+type MediaKind string
+
+const (
+	MediaVideo MediaKind = "video"
+	MediaImage MediaKind = "image"
+)
+
+// ImageSendMode selects whether an image is uploaded as a Telegram photo
+// (compressed preview, album-compatible with videos) or as an original
+// uncompressed document file.
+type ImageSendMode string
+
+const (
+	ImageSendPhoto    ImageSendMode = "photo"
+	ImageSendDocument ImageSendMode = "document"
+)
+
+// ImageMetadata records inspected image dimensions, format, EXIF orientation,
+// and Telegram photo-limit eligibility.
+type ImageMetadata struct {
+	Width              int    `json:"width,omitempty"`
+	Height             int    `json:"height,omitempty"`
+	Format             string `json:"format,omitempty"`
+	MIME               string `json:"mime,omitempty"`
+	Orientation        int    `json:"orientation,omitempty"`
+	PhotoIssue         string `json:"photo_issue,omitempty"`
+	NeedsConvert       bool   `json:"needs_convert,omitempty"`
+	ConvertUnsupported bool   `json:"convert_unsupported,omitempty"`
+}
+
+// StagedMediaKind identifies whether a staged item is a Telegram Document or
+// a Telegram Photo. Empty defaults to StagedDocument for legacy queues.
+type StagedMediaKind string
+
+const (
+	StagedDocument StagedMediaKind = "document"
+	StagedPhoto    StagedMediaKind = "photo"
+)
+
 // VideoMetadata contains the fields needed to make Telegram render an
 // uploaded MP4 as a video, plus non-fatal source-container diagnostics.
 // Duration is expressed in whole seconds.
@@ -48,6 +90,9 @@ type Job struct {
 	MessageID       int           `json:"message_id,omitempty"`
 	ChannelID       int64         `json:"channel_id,omitempty"`
 	Metadata        VideoMetadata `json:"metadata"`
+	MediaKind       MediaKind     `json:"media_kind,omitempty"`
+	ImageSendMode   ImageSendMode `json:"image_send_mode,omitempty"`
+	ImageMetadata   ImageMetadata `json:"image_metadata,omitzero"`
 	Error           string        `json:"error,omitempty"`
 	StartedAt       *time.Time    `json:"started_at,omitempty"`
 	CompletedAt     *time.Time    `json:"completed_at,omitempty"`
@@ -83,6 +128,34 @@ type Job struct {
 	CaptionCustom bool   `json:"caption_custom,omitempty"`
 }
 
+// EffectiveMediaKind returns the job's media kind, defaulting legacy empty
+// values to MediaVideo.
+func (j Job) EffectiveMediaKind() MediaKind {
+	if j.MediaKind == MediaImage {
+		return MediaImage
+	}
+	return MediaVideo
+}
+
+// EffectiveImageSendMode returns how an image job should be sent, defaulting
+// empty values to ImageSendPhoto.
+func (j Job) EffectiveImageSendMode() ImageSendMode {
+	if j.ImageSendMode == ImageSendDocument {
+		return ImageSendDocument
+	}
+	return ImageSendPhoto
+}
+
+// AlbumClass returns the Telegram sendMultiMedia compatibility bucket.
+// Photos and videos can share a "visual" album; document files must stay in
+// their own "document" group.
+func (j Job) AlbumClass() string {
+	if j.EffectiveMediaKind() == MediaImage && j.EffectiveImageSendMode() == ImageSendDocument {
+		return "document"
+	}
+	return "visual"
+}
+
 // MaxAlbumSize is the most items Telegram accepts in one media group.
 const MaxAlbumSize = 10
 
@@ -90,14 +163,25 @@ const MaxAlbumSize = 10
 // code units.
 const MaxCaptionUTF16 = 1024
 
-// StagedMedia identifies a document uploaded with messages.uploadMedia: it is
-// on Telegram's servers but no message refers to it yet.
+// StagedMedia identifies a document or photo uploaded with messages.uploadMedia:
+// it is on Telegram's servers but no message refers to it yet.
 type StagedMedia struct {
-	DocumentID    int64      `json:"document_id"`
-	AccessHash    int64      `json:"access_hash"`
-	FileReference []byte     `json:"file_reference,omitempty"`
-	StagedAt      *time.Time `json:"staged_at,omitempty"`
-	PreserveVideo bool       `json:"preserve_video,omitempty"`
+	Kind          StagedMediaKind `json:"kind,omitempty"`
+	DocumentID    int64           `json:"document_id,omitempty"`
+	PhotoID       int64           `json:"photo_id,omitempty"`
+	AccessHash    int64           `json:"access_hash"`
+	FileReference []byte          `json:"file_reference,omitempty"`
+	StagedAt      *time.Time      `json:"staged_at,omitempty"`
+	PreserveVideo bool            `json:"preserve_video,omitempty"`
+}
+
+// EffectiveKind returns the staged media kind, defaulting legacy empty values
+// to StagedDocument.
+func (s StagedMedia) EffectiveKind() StagedMediaKind {
+	if s.Kind == StagedPhoto {
+		return StagedPhoto
+	}
+	return StagedDocument
 }
 
 // Progress is emitted by long-running upload and move operations. The UI may

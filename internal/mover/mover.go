@@ -6,6 +6,7 @@ package mover
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -196,6 +197,14 @@ func (m *Mover) Move(ctx context.Context, source, destination string, progress .
 	return m.copyAfterEXDEV(ctx, source, destination, sourceInfo.Mode(), total, cb, ops)
 }
 
+func uniquePartialPath(destination string) string {
+	var raw [4]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return partialPath(destination)
+	}
+	return filepath.Join(filepath.Dir(destination), "."+filepath.Base(destination)+"."+hex.EncodeToString(raw[:])+".partial")
+}
+
 // copyAfterEXDEV performs the durable, verified copy path.  It intentionally
 // keeps the source untouched until every verification and fsync has succeeded.
 func (m *Mover) copyAfterEXDEV(
@@ -210,12 +219,7 @@ func (m *Mover) copyAfterEXDEV(
 		return err
 	}
 
-	sourceDigest, err := hashFile(ctx, source, ops)
-	if err != nil {
-		return fmt.Errorf("mover: hash source %q: %w", source, err)
-	}
-
-	partial := partialPath(destination)
+	partial := uniquePartialPath(destination)
 	partialFile, err := ops.createPartial(partial, mode)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -244,9 +248,12 @@ func (m *Mover) copyAfterEXDEV(
 		return fmt.Errorf("mover: open source %q for copy: %w", source, err)
 	}
 
+	// Hash the source while copying to avoid an extra full-file read and keep
+	// progress moving immediately.
+	sourceHasher := sha256.New()
 	var copied int64
 	copyErr := func() error {
-		copied, err = copyWithContext(ctx, partialFile, sourceFile, func(done int64) {
+		copied, err = copyWithContext(ctx, io.MultiWriter(partialFile, sourceHasher), sourceFile, func(done int64) {
 			emitProgress(cb, done, total, time.Now())
 		})
 		return err
@@ -261,6 +268,8 @@ func (m *Mover) copyAfterEXDEV(
 	if copied != total {
 		return fmt.Errorf("mover: copied %d bytes from %q, expected %d", copied, source, total)
 	}
+	var sourceDigest [sha256.Size]byte
+	sourceHasher.Sum(sourceDigest[:0])
 
 	if err := ctx.Err(); err != nil {
 		return err
@@ -310,17 +319,9 @@ func (m *Mover) copyAfterEXDEV(
 		return fmt.Errorf("mover: sync destination directory %q: %w", filepath.Dir(destination), err)
 	}
 
-	destinationDigest, err := hashFile(ctx, destination, ops)
-	if err != nil {
-		return fmt.Errorf("mover: hash destination %q: %w", destination, err)
-	}
-	if destinationDigest != sourceDigest {
-		return checksumError(source, destination, sourceDigest, destinationDigest)
-	}
-
 	// Re-read the source immediately before removing it.  This closes the most
-	// important race in a copy move: a source changing after the initial hash
-	// must never be silently deleted.
+	// important race in a copy move: a source changing after the copy must
+	// never be silently deleted.
 	currentSourceDigest, err := hashFile(ctx, source, ops)
 	if err != nil {
 		return fmt.Errorf("mover: re-hash source %q: %w", source, err)

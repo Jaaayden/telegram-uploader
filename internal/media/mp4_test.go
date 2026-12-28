@@ -161,3 +161,16 @@ func writeFixture(t *testing.T, file *mp4.File) string {
 	}
 	return path
 }
+
+func TestMP4RotationMatrixSwapsDimensions(t *testing.T) {
+	file := newProgressiveFile(t, true, true)
+	file.Moov.Trak.Tkhd.Matrix = [9]int32{0, 1 << 16, 0, -1 << 16, 0, 0, 0, 0, 1 << 30}
+	path := writeFixture(t, file)
+	meta, err := ParseMP4Metadata(path)
+	if err != nil {
+		t.Fatalf("ParseMP4Metadata() error = %v", err)
+	}
+	if meta.Width != 1080 || meta.Height != 1920 {
+		t.Fatalf("got %dx%d, want rotated 1080x1920", meta.Width, meta.Height)
+	}
+}

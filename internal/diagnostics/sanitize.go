@@ -12,7 +12,7 @@ var (
 	// case.
 	sensitiveAssignment = regexp.MustCompile(`(?i)(\b(?:api[_ -]?hash|bot[_ -]?token|access[_ -]?token|refresh[_ -]?token|client[_ -]?secret|proxy[_ -]?password|password|passwd|secret|authorization|auth|session(?:[_ -]?string)?|token)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)`)
 	bearerCredential    = regexp.MustCompile(`(?i)\bBearer\s+[^\s,;}\]]+`)
-	telegramBotToken    = regexp.MustCompile(`\b\d{6,12}:[A-Za-z0-9_-]{20,}\b`)
+	telegramBotToken    = regexp.MustCompile(`(?:\bbot|\b)\d{6,12}:[A-Za-z0-9_-]{20,}\b`)
 )
 
 // redact removes credential-shaped values from messages before they are
@@ -27,7 +27,7 @@ func redact(message string) string {
 		strings.Contains(lower, "passwd") || strings.Contains(lower, "secret") ||
 		strings.Contains(lower, "session") || strings.Contains(lower, "auth") ||
 		strings.Contains(lower, "api_hash") || strings.Contains(lower, "api hash") ||
-		strings.Contains(lower, "api-hash") {
+		strings.Contains(lower, "api-hash") || strings.Contains(lower, "apihash") {
 		message = sensitiveAssignment.ReplaceAllString(message, "$1[REDACTED]")
 	}
 	if strings.Contains(lower, "bearer") {

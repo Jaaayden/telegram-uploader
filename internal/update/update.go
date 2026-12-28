@@ -81,11 +81,11 @@ type Updater struct {
 func AssetNameFor(goos, goarch string) string {
 	switch goos + "/" + goarch {
 	case "darwin/arm64":
-		return "TelegramVideoUploader-macos-arm64.zip"
+		return "TelegramUploader-macos-arm64.zip"
 	case "darwin/amd64":
-		return "TelegramVideoUploader-macos-x86_64.zip"
+		return "TelegramUploader-macos-x86_64.zip"
 	case "windows/amd64":
-		return "TelegramVideoUploader-windows-amd64.exe"
+		return "TelegramUploader-windows-amd64.exe"
 	default:
 		return ""
 	}
@@ -135,7 +135,7 @@ func (u *Updater) Check(ctx context.Context) (Release, bool, error) {
 		return Release{}, false, err
 	}
 	request.Header.Set("Accept", "application/vnd.github+json")
-	request.Header.Set("User-Agent", "telegram-video-uploader-updater")
+	request.Header.Set("User-Agent", "telegram-uploader-updater")
 	response, err := u.client().Do(request)
 	if err != nil {
 		return Release{}, false, fmt.Errorf("检查更新失败：%w", err)
@@ -151,10 +151,14 @@ func (u *Updater) Check(ctx context.Context) (Release, bool, error) {
 	if err := json.NewDecoder(io.LimitReader(response.Body, maxMetadataBytes)).Decode(&payload); err != nil {
 		return Release{}, false, fmt.Errorf("检查更新失败：无法解析发布信息：%w", err)
 	}
+	pageURL := strings.TrimSpace(payload.HTMLURL)
+	if pageURL != "" && u.checkDownloadURL(pageURL) != nil {
+		pageURL = ""
+	}
 	release := Release{
 		Version: strings.TrimPrefix(strings.TrimSpace(payload.TagName), "v"),
 		Notes:   strings.TrimSpace(payload.Body),
-		PageURL: payload.HTMLURL,
+		PageURL: pageURL,
 	}
 	if _, ok := parseVersion(release.Version); !ok {
 		return Release{}, false, fmt.Errorf("检查更新失败：无法识别版本号 %q", payload.TagName)
@@ -219,7 +223,7 @@ func (u *Updater) Download(ctx context.Context, release Release, progress func(d
 	if err != nil {
 		return "", err
 	}
-	request.Header.Set("User-Agent", "telegram-video-uploader-updater")
+	request.Header.Set("User-Agent", "telegram-uploader-updater")
 	response, err := u.client().Do(request)
 	if err != nil {
 		return "", fmt.Errorf("下载更新失败：%w", err)
@@ -287,7 +291,7 @@ func (u *Updater) fetchChecksum(ctx context.Context, release Release) (string, e
 	if err != nil {
 		return "", err
 	}
-	request.Header.Set("User-Agent", "telegram-video-uploader-updater")
+	request.Header.Set("User-Agent", "telegram-uploader-updater")
 	response, err := u.client().Do(request)
 	if err != nil {
 		return "", fmt.Errorf("下载更新失败：无法获取校验文件：%w", err)

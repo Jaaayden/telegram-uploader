@@ -17,7 +17,8 @@ var (
 	ErrAlreadyRunning     = errors.New("Telegram 客户端已经在运行")
 	ErrWrongBotSession    = errors.New("保存的会话属于另一个 Bot，请清除会话后重试")
 	ErrChannelNotWritable = errors.New("Bot 没有该频道的发帖权限")
-	ErrUploadData         = errors.New("视频数据上传未完成")
+	ErrUploadData         = errors.New("文件数据上传未完成")
+	ErrSendRejected       = errors.New("Telegram 拒绝了此次发送")
 	ErrSendOutcomeUnknown = errors.New("频道消息的最终状态未知")
 )
 
@@ -92,13 +93,16 @@ type Events struct {
 }
 
 type UploadRequest struct {
-	Channel  model.Channel
-	Path     string
-	File     *os.File
-	Name     string
-	Caption  string
-	RandomID int64
-	Metadata model.VideoMetadata
+	Channel       model.Channel
+	Path          string
+	File          *os.File
+	Name          string
+	Caption       string
+	RandomID      int64
+	Metadata      model.VideoMetadata
+	MediaKind     model.MediaKind
+	ImageSendMode model.ImageSendMode
+	ImageMetadata model.ImageMetadata
 	// Resume continues an earlier attempt for the same file; the zero value
 	// starts over. OnCheckpoint reports how far the
 	// upload got so the caller can pass it back in a later request, and

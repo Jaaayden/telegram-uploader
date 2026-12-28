@@ -151,15 +151,22 @@ type Service struct {
 	lastLogConnAt       time.Time
 	suppressedConnLogs  int
 
-	snapshot    coreapp.Snapshot
-	stats       queueStats
-	jobsRev     uint64
-	sentJobs    map[string]JobView
-	sentOrder   []string
-	frontReady  bool
-	scan        *scanResult
-	scanning    bool
-	scanCounter uint64
+	snapshot           coreapp.Snapshot
+	hasAppliedSnapshot bool
+	stats              queueStats
+	jobsRev            uint64
+	sentJobs           map[string]JobView
+	sentOrder          []string
+	frontReady         bool
+	scan               *scanResult
+	scanning           bool
+	picking            bool
+	adding             bool
+	scanCounter        uint64
+	thumbCache         map[string]string
+	thumbOrder         []string
+	thumbSem           chan struct{}
+	thumbInFlight      map[string]*thumbFlight
 
 	moveActive bool
 	moveCancel context.CancelFunc
@@ -201,6 +208,8 @@ func New(options Options) (*Service, error) {
 		dirty:          make(chan struct{}, 1),
 		notices:        append([]string(nil), options.Notices...),
 		sentJobs:       make(map[string]JobView),
+		thumbSem:       make(chan struct{}, thumbnailWorkers),
+		thumbInFlight:  make(map[string]*thumbFlight),
 	}
 	if s.newClient == nil {
 		s.newClient = func(config tgtransport.Config, events tgtransport.Events) (Client, error) {
@@ -363,6 +372,7 @@ func (s *Service) applySnapshot(snapshot coreapp.Snapshot) {
 		return
 	}
 	s.snapshot = snapshot
+	s.hasAppliedSnapshot = true
 	s.stats = computeStats(snapshot.Jobs)
 	var delta *JobsDelta
 	if s.frontReady {

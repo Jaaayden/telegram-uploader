@@ -37,6 +37,11 @@ type JobView struct {
 	// an explicit empty caption when CaptionCustom is true and CustomCaption is "").
 	CustomCaption   string  `json:"customCaption,omitempty"`
 	CaptionCustom   bool    `json:"captionCustom,omitempty"`
+	MediaKind       string  `json:"mediaKind,omitempty"`
+	ImageSendMode   string  `json:"imageSendMode,omitempty"`
+	Width           int     `json:"width,omitempty"`
+	Height          int     `json:"height,omitempty"`
+	Format          string  `json:"format,omitempty"`
 	CompletedAt     int64   `json:"completedAt,omitempty"`
 	UploadElapsedMs int64   `json:"uploadElapsedMs,omitempty"`
 	AvgSpeed        float64 `json:"avgSpeed,omitempty"`
@@ -89,6 +94,11 @@ func jobView(job model.Job, removing bool) JobView {
 	if job.CompletedAt != nil {
 		completedAt = job.CompletedAt.UnixMilli()
 	}
+	mediaKind := job.EffectiveMediaKind()
+	imageSendMode := ""
+	if mediaKind == model.MediaImage {
+		imageSendMode = string(job.EffectiveImageSendMode())
+	}
 	return JobView{
 		Note:            note,
 		ID:              job.ID,
@@ -105,6 +115,11 @@ func jobView(job model.Job, removing bool) JobView {
 		Staged:          job.Staged != nil && (job.State == model.JobQueued || job.State == model.JobInterrupted),
 		CustomCaption:   job.CustomCaption,
 		CaptionCustom:   job.CaptionCustom,
+		MediaKind:       string(mediaKind),
+		ImageSendMode:   imageSendMode,
+		Width:           job.ImageMetadata.Width,
+		Height:          job.ImageMetadata.Height,
+		Format:          job.ImageMetadata.Format,
 		CompletedAt:     completedAt,
 		UploadElapsedMs: job.UploadElapsedMs,
 		AvgSpeed:        job.AvgSpeed,
@@ -344,15 +359,17 @@ func channelTitle(channel model.Channel) string {
 func (s *Service) scheduleWaitingLocked() string {
 	switch {
 	case s.snapshot.Running:
-		return "等待当前视频停下"
+		return "等待当前文件停下"
 	case !s.connected:
 		return "等待 Telegram 连接"
 	case s.snapshot.Channel.ID == 0:
 		return "等待绑定频道"
 	case !s.stats.Runnable:
-		return "等待队列里有待上传的视频"
+		return "等待队列里有待上传的文件"
 	case s.moveActive:
 		return "等待文件移动完成"
+	case s.scanning:
+		return "等待扫描完成"
 	default:
 		return "正在准备开始"
 	}

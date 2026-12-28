@@ -10,8 +10,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -134,11 +139,24 @@ func (c *Client) StageVideo(ctx context.Context, request tgtransport.UploadReque
 	c.nextDocID++
 	docID := 1000 + c.nextDocID
 	c.mu.Unlock()
-	return model.StagedMedia{
-		DocumentID:    docID,
+	kind := model.StagedDocument
+	if request.MediaKind == model.MediaImage && request.ImageSendMode != model.ImageSendDocument {
+		kind = model.StagedPhoto
+	}
+	now := time.Now().UTC()
+	staged := model.StagedMedia{
+		Kind:          kind,
 		AccessHash:    1,
 		FileReference: []byte("demo-ref"),
-	}, nil
+		StagedAt:      &now,
+	}
+	if kind == model.StagedPhoto {
+		staged.PhotoID = docID
+	} else {
+		staged.DocumentID = docID
+		staged.PreserveVideo = request.MediaKind != model.MediaImage
+	}
+	return staged, nil
 }
 
 func (c *Client) SendAlbum(ctx context.Context, _ model.Channel, items []tgtransport.AlbumItem) ([]int, error) {
@@ -189,21 +207,27 @@ func (c *Client) simulateTransfer(ctx context.Context, request tgtransport.Uploa
 	rate := float64(simulatedRate)
 	step := simulatedRate / int64(time.Second/tick)
 	for done < total {
+		stepBegan := time.Now()
 		chunk := min(step, total-done)
-		if limit := c.limiter.Limit(); limit > 0 {
+		limit := c.limiter.Limit()
+		if limit > 0 {
 			// Keep progress smooth under a low limit: ten slices per second.
 			chunk = min(chunk, max(limit/10, 1))
 		}
 		if err := c.limiter.Wait(ctx, int(chunk)); err != nil {
 			return err
 		}
-		select {
-		case <-time.After(tick):
-		case <-ctx.Done():
-			return ctx.Err()
+		if remaining := tick - time.Since(stepBegan); remaining > 0 {
+			timer := time.NewTimer(remaining)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
 		}
 		done += chunk
-		if request.OnCheckpoint != nil {
+		if request.OnCheckpoint != nil && total > tgtransport.BigFileThreshold {
 			request.OnCheckpoint(tgtransport.ResumeToken{
 				FileID: fileID, Parts: int(done / tgtransport.UploadPartSize),
 				PartSize: tgtransport.UploadPartSize, Size: total, At: time.Now(),
@@ -276,32 +300,68 @@ var (
 	QueueSamples = []Sample{
 		{"01 开场与课程介绍.mp4", 186 * mib},
 		{"02 环境准备.mp4", 412 * mib},
-		{"03 第一个示例.mp4", 655 * mib},
-		{"04 进阶技巧（上）.mp4", 1310 * mib},
+		{"03 封面海报.jpg", 2 * mib},
+		{"04 架构示意图.png", 3 * mib},
 		{"05 进阶技巧（下）.mp4", 2360 * mib},
 		{"06 常见问题答疑.mp4", 498 * mib},
-		{"07 实战演练.mp4", 920 * mib},
+		{"07 实拍图集.jpg", 4 * mib},
 		{"08 总结与后续.mp4", 143 * mib},
 	}
 	FolderSamples = []Sample{
 		{"番外 1 花絮.mp4", 88 * mib},
-		{"番外 2 访谈.mp4", 301 * mib},
-		{"番外 10 彩蛋.mp4", 57 * mib},
+		{"番外 2 海报原图.png", 6 * mib},
+		{"番外 3 剧照.jpg", 3 * mib},
 	}
 )
 
-// WriteSamples creates sparse MP4 files of the given sizes in dir. They have
-// a valid header and take almost no disk space.
+// WriteSamples creates sparse MP4 files or real sample PNG/JPEG images in dir.
+// They take minimal disk space and let demo mode preview thumbnails too.
 func WriteSamples(dir string, samples []Sample) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	for _, sample := range samples {
-		if err := writeSparseMP4(filepath.Join(dir, sample.Name), sample.Size); err != nil {
+	for idx, sample := range samples {
+		path := filepath.Join(dir, sample.Name)
+		ext := strings.ToLower(filepath.Ext(sample.Name))
+		if ext == ".jpg" || ext == ".jpeg" || ext == ".png" {
+			if err := writeDemoImage(path, ext, idx); err != nil {
+				return fmt.Errorf("demo: write %s: %w", sample.Name, err)
+			}
+			continue
+		}
+		if err := writeSparseMP4(path, sample.Size); err != nil {
 			return fmt.Errorf("demo: write %s: %w", sample.Name, err)
 		}
 	}
 	return nil
+}
+
+func writeDemoImage(path, ext string, seed int) error {
+	w, h := 320, 200
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			r := uint8((x*255/w + seed*47) % 256)
+			g := uint8((y*255/h + seed*73) % 256)
+			b := uint8((180 + seed*29) % 256)
+			img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+		}
+	}
+	out, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	var encErr error
+	if ext == ".png" {
+		encErr = png.Encode(out, img)
+	} else {
+		encErr = jpeg.Encode(out, img, &jpeg.Options{Quality: 85})
+	}
+	closeErr := out.Close()
+	if encErr != nil {
+		return encErr
+	}
+	return closeErr
 }
 
 func writeSparseMP4(path string, size int64) error {

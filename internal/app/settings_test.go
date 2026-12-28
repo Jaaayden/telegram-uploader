@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -65,4 +66,82 @@ func TestSaveSettingsAlwaysPersistsUploadConcurrency(t *testing.T) {
 	if !strings.Contains(string(data), want) {
 		t.Fatalf("saved settings missing default upload_concurrency: %s", data)
 	}
+}
+
+func TestMigrateLegacyDataDir(t *testing.T) {
+	t.Run("migrates when only legacy exists", func(t *testing.T) {
+		parent := t.TempDir()
+		legacy := filepath.Join(parent, legacyAppDataDirName)
+		next := filepath.Join(parent, appDataDirName)
+		if err := os.MkdirAll(legacy, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(legacy, "settings.json"), []byte(`{"ok":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := migrateLegacyDataDir(legacy, next); err != nil {
+			t.Fatalf("migrateLegacyDataDir: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(next, "settings.json")); err != nil {
+			t.Fatalf("expected migrated file in new dir: %v", err)
+		}
+		if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected legacy dir to be renamed away, stat err=%v", err)
+		}
+	})
+
+	t.Run("no-op when new already exists", func(t *testing.T) {
+		parent := t.TempDir()
+		legacy := filepath.Join(parent, legacyAppDataDirName)
+		next := filepath.Join(parent, appDataDirName)
+		if err := os.MkdirAll(legacy, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(next, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(legacy, "old.txt"), []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(next, "new.txt"), []byte("new"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := migrateLegacyDataDir(legacy, next); err != nil {
+			t.Fatalf("migrateLegacyDataDir: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(next, "new.txt")); err != nil {
+			t.Fatalf("new dir should remain intact: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(legacy, "old.txt")); err != nil {
+			t.Fatalf("legacy dir should remain untouched: %v", err)
+		}
+	})
+
+	t.Run("no-op when neither exists", func(t *testing.T) {
+		parent := t.TempDir()
+		if err := migrateLegacyDataDir(filepath.Join(parent, "legacy"), filepath.Join(parent, "next")); err != nil {
+			t.Fatalf("migrateLegacyDataDir: %v", err)
+		}
+	})
+
+	t.Run("migrates into existing empty destination dir", func(t *testing.T) {
+		parent := t.TempDir()
+		legacy := filepath.Join(parent, "legacy")
+		next := filepath.Join(parent, "next")
+		if err := os.MkdirAll(legacy, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(next, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(legacy, "settings.json"), []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := migrateLegacyDataDir(legacy, next); err != nil {
+			t.Fatalf("migrateLegacyDataDir: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(next, "settings.json")); err != nil {
+			t.Fatalf("expected settings.json migrated into empty destination: %v", err)
+		}
+	})
 }

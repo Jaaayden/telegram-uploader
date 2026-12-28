@@ -216,20 +216,40 @@ func (c *Controller) ReorderJobs(ids []string, action ReorderAction, targetID st
 					if !exists {
 						return false, nil
 					}
-					// Dropping near a pinned job resolves to the first movable
-					// unit after pinnedIdx, or the bottom if none follow it.
-					foundAfter := -1
-					for uIdx, u := range units {
-						if originalPosByID[u.jobs[0].ID] > pinnedIdx {
-							foundAfter = uIdx
-							break
+					// Moving grp-keep/item relative to a pinned job:
+					// ReorderBefore pinnedIdx -> place right before the pinned
+					// slot (after the last movable before pinnedIdx, or Top).
+					// ReorderAfter pinnedIdx -> place right after the pinned
+					// slot (before the first movable after pinnedIdx, or Bottom).
+					if action == ReorderBefore {
+						foundBefore := -1
+						for uIdx, u := range units {
+							if originalPosByID[u.jobs[0].ID] < pinnedIdx {
+								foundBefore = uIdx
+							} else {
+								break
+							}
 						}
-					}
-					if foundAfter >= 0 {
-						targetUnitIdx = foundAfter
-						effectiveAction = ReorderBefore
+						if foundBefore >= 0 {
+							targetUnitIdx = foundBefore
+							effectiveAction = ReorderAfter
+						} else {
+							effectiveAction = ReorderTop
+						}
 					} else {
-						effectiveAction = ReorderBottom
+						foundAfter := -1
+						for uIdx, u := range units {
+							if originalPosByID[u.jobs[0].ID] > pinnedIdx {
+								foundAfter = uIdx
+								break
+							}
+						}
+						if foundAfter >= 0 {
+							targetUnitIdx = foundAfter
+							effectiveAction = ReorderBefore
+						} else {
+							effectiveAction = ReorderBottom
+						}
 					}
 				}
 				if (effectiveAction == ReorderBefore || effectiveAction == ReorderAfter) &&
@@ -238,9 +258,10 @@ func (c *Controller) ReorderJobs(ids []string, action ReorderAction, targetID st
 				}
 			}
 			units = reorderUnitSlice(units, effectiveAction, targetUnitIdx)
-			reordered = reordered[:0]
-			for _, u := range units {
-				reordered = append(reordered, u.jobs...)
+			if placed, ok := placeUnitsWithoutSplitting(movableIndices, units); ok {
+				reordered = placed
+			} else {
+				return false, nil
 			}
 		}
 
@@ -264,9 +285,60 @@ func (c *Controller) ReorderJobs(ids []string, action ReorderAction, targetID st
 			return false, err
 		}
 		if c.commitCandidate(nextJobs, folder, revision) {
+			c.cancelLookaheadForJobs(selectedSet)
 			return true, nil
 		}
 	}
+}
+
+// placeUnitsWithoutSplitting packs reorder units into contiguous runs of
+// movableIndices (separated by pinned jobs) so no multi-member group is ever
+// split across a pinned entry. Returns (nil, false) if no valid packing exists.
+func placeUnitsWithoutSplitting(movableIndices []int, units []reorderUnit) ([]model.Job, bool) {
+	if len(movableIndices) == 0 {
+		return nil, true
+	}
+	var runs []int
+	runLen := 1
+	for i := 1; i < len(movableIndices); i++ {
+		if movableIndices[i] == movableIndices[i-1]+1 {
+			runLen++
+		} else {
+			runs = append(runs, runLen)
+			runLen = 1
+		}
+	}
+	runs = append(runs, runLen)
+
+	used := make([]bool, len(units))
+	out := make([]model.Job, 0, len(movableIndices))
+	for _, cap := range runs {
+		rem := cap
+		for rem > 0 {
+			pick := -1
+			for i, u := range units {
+				if used[i] {
+					continue
+				}
+				if len(u.jobs) <= rem {
+					pick = i
+					break
+				}
+			}
+			if pick < 0 {
+				return nil, false
+			}
+			used[pick] = true
+			out = append(out, units[pick].jobs...)
+			rem -= len(units[pick].jobs)
+		}
+	}
+	for _, u := range used {
+		if !u {
+			return nil, false
+		}
+	}
+	return out, true
 }
 
 func singleSelectedGroup(movable []model.Job, selectedSet map[string]struct{}) (string, bool) {

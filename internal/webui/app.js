@@ -56,6 +56,7 @@
   let S = null; // service state (everything but queue rows)
   const jobs = new Map();
   let order = [];
+  const orderIndex = new Map();
   let jobsRev = 0;
   let ready = false;
   const queued = []; // events that arrived before init finished
@@ -73,6 +74,111 @@
   let dropLine = null;
   let logs = [];
   let logFilter = 'all';
+  const thumbCache = new Map();
+  const MAX_THUMB_CACHE = 400;
+  const thumbPending = new Set();
+  const thumbMissing = new Set();
+  let thumbTimer = 0;
+  let thumbInFlight = false;
+  const thumbWaitQueue = new Set();
+
+  function setThumbCache(key, val) {
+    if (thumbCache.has(key)) thumbCache.delete(key);
+    while (thumbCache.size >= MAX_THUMB_CACHE) {
+      const oldest = thumbCache.keys().next().value;
+      thumbCache.delete(oldest);
+    }
+    thumbCache.set(key, val);
+  }
+
+  const MEDIA_EXT_RE = /\.(mp4|jpe?g|png|webp|gif|bmp|tiff?|heic|heif)$/i;
+  const SVG_NS = ['ht', 'tp://www.w3.org/2000/svg'].join('');
+  function makeMediaIcon(kind) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 20 20');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(SVG_NS, 'path');
+    if (kind === 'image') {
+      path.setAttribute('d', 'M3 4.5A1.5 1.5 0 0 1 4.5 3h11A1.5 1.5 0 0 1 17 4.5v11a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 15.5v-11Zm2 1v7.2l2.8-2.8a1 1 0 0 1 1.4 0l2.1 2.1 1.5-1.5a1 1 0 0 1 1.4 0l.8.8V5.5H5Zm2.5 2a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Z');
+    } else {
+      path.setAttribute('d', 'M3 5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v1.6l3-2A.75.75 0 0 1 18 5.2v9.6a.75.75 0 0 1-1.1.65l-3-2V15a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5Z');
+    }
+    svg.append(path);
+    return svg;
+  }
+  function mediaBadgeInfo(job) {
+    if (job.mediaKind === 'image') {
+      if (job.imageSendMode === 'document') return { cls: 'media-badge is-doc', text: '原图' };
+      return { cls: 'media-badge is-photo', text: '相册图' };
+    }
+    return { cls: 'media-badge is-video', text: '视频' };
+  }
+  function albumClassOf(job) {
+    return job && job.mediaKind === 'image' && job.imageSendMode === 'document' ? 'document' : 'visual';
+  }
+  function renderThumbNode(container, kind, cacheKey, map = thumbCache) {
+    if (kind !== 'image') {
+      if (container.dataset.thumbKind !== 'video') {
+        container.dataset.thumbKind = 'video';
+        container.dataset.thumbKey = '';
+        container.replaceChildren(makeMediaIcon('video'));
+      }
+      return;
+    }
+    const url = map.get(cacheKey);
+    if (url) {
+      if (container.dataset.thumbKey !== cacheKey || !container.firstChild || container.firstChild.tagName !== 'IMG') {
+        container.dataset.thumbKind = 'image-ready';
+        container.dataset.thumbKey = cacheKey;
+        container.replaceChildren(el('img', { src: url, alt: '' }));
+      }
+      return;
+    }
+    if (container.dataset.thumbKind !== 'image-empty') {
+      container.dataset.thumbKind = 'image-empty';
+      container.dataset.thumbKey = cacheKey;
+      container.replaceChildren(makeMediaIcon('image'));
+    }
+  }
+  function flushJobThumbQueue() {
+    if (thumbInFlight || thumbTimer || thumbWaitQueue.size === 0) return;
+    thumbTimer = setTimeout(async () => {
+      thumbTimer = 0;
+      const batch = [];
+      for (const item of [...thumbWaitQueue]) {
+        thumbWaitQueue.delete(item);
+        if (!jobs.has(item) || !rows.has(item) || thumbCache.has(item) || thumbPending.has(item) || thumbMissing.has(item)) continue;
+        batch.push(item);
+        thumbPending.add(item);
+        if (batch.length >= 24) break;
+      }
+      if (!batch.length) {
+        if (thumbWaitQueue.size > 0) flushJobThumbQueue();
+        return;
+      }
+      thumbInFlight = true;
+      try {
+        const res = await call('getThumbnails', { jobIds: batch });
+        for (const item of batch) {
+          thumbPending.delete(item);
+          if (!jobs.has(item)) continue;
+          if (res && res[item]) setThumbCache(item, res[item]);
+          else thumbMissing.add(item);
+        }
+        renderList();
+      } catch {
+        for (const item of batch) thumbPending.delete(item);
+      } finally {
+        thumbInFlight = false;
+      }
+      if (thumbWaitQueue.size > 0) flushJobThumbQueue();
+    }, 60);
+  }
+  function scheduleJobThumbFetch(id) {
+    if (!id || thumbCache.has(id) || thumbPending.has(id) || thumbMissing.has(id)) return;
+    thumbWaitQueue.add(id);
+    flushJobThumbQueue();
+  }
 
   const MAX_CAPTION = 1024;
   const PINNED_STATES = new Set(['uploading', 'sending', 'confirming', 'sent', 'moving', 'moved']);
@@ -186,6 +292,7 @@
       const scrim = el('div', { class: 'modal-scrim' });
       const box = el('div', { class: 'modal' + (wide ? ' wide' : ''), role: 'dialog' });
       const close = (value) => { scrim.remove(); document.removeEventListener('keydown', onKey, true); resolve(value); };
+      box._close = close;
       const onKey = (event) => {
         if (event.key === 'Escape' && dismissable && scrim === $('modalRoot').lastChild) { event.stopPropagation(); close(null); }
       };
@@ -226,7 +333,7 @@
   }
 
   function defaultNameCaption(name) {
-    return name && name.toLowerCase().endsWith('.mp4') ? name.slice(0, -4) : (name || '');
+    return name ? name.replace(MEDIA_EXT_RE, '') : '';
   }
   function utf16Truncate(s, maxUnits = MAX_CAPTION) {
     if (!s || s.length <= maxUnits) return s || '';
@@ -256,6 +363,12 @@
     if (job.groupId && pinnedGroups.has(job.groupId)) return false;
     return true;
   }
+  function isJobGroupable(job) {
+    if (!job || (job.state !== 'queued' && job.state !== 'interrupted') || job.removing) return false;
+    if (isJobActive(job.id)) return false;
+    if (job.groupId && pinnedGroups.has(job.groupId)) return false;
+    return true;
+  }
 
   // ---------- job presentation ----------
   function describe(job) {
@@ -263,13 +376,15 @@
     const warn = job.truncated ? '源文件尾部不完整，原样上传 · ' : '';
     const canCap = isJobCaptionEditable(job);
     const withCap = (list) => (canCap ? [['edit-caption', 'Caption'], ...list] : list);
+    const moving = !!(S && (S.queue.running || S.move.active));
+    const withMove = (list) => (moving ? list : [...list]);
     switch (job.state) {
       case 'queued':
         if (job.staged && job.error) return { tone: 'warn', text: job.error, bar: 1, actions: withCap([['cancel', '取消']]) };
         if (job.staged) return { tone: 'accent', text: '已上传，等待同组合并发送', bar: 1, actions: withCap([['cancel', '取消']]) };
         if (job.error) return { tone: 'warn', text: warn + job.error, actions: withCap([['cancel', '取消']]) };
         return { tone: '', text: warn + '等待上传', actions: withCap([['cancel', '取消']]) };
-      case 'oversize': return { tone: 'warn', text: '超过 Bot 的上传上限，不会上传', actions: [['move-file', '移动']] };
+      case 'oversize': return { tone: 'warn', text: '超过 Bot 的上传上限，不会上传', actions: withMove(moving ? [] : [['move-file', '移动']]) };
       case 'uploading': {
         const bar = job.size > 0 ? job.uploaded / job.size : 0;
         if (job.note) return { tone: 'accent', text: warn + job.note, bar, actions: [['cancel', '取消']] };
@@ -291,7 +406,7 @@
         return { tone: 'success', text: parts.join(' · '), actions: [] };
       }
       case 'cancelled': return { tone: 'muted', text: '已取消', actions: withCap([['retry', '重试']]) };
-      case 'failed': return { tone: 'danger', text: '失败' + (job.error ? '：' + job.error : ''), actions: withCap([['retry', '重试'], ['move-file', '移动'], ['skip', '跳过']]) };
+      case 'failed': return { tone: 'danger', text: '失败' + (job.error ? '：' + job.error : ''), actions: withCap(moving ? [['retry', '重试'], ['skip', '跳过']] : [['retry', '重试'], ['move-file', '移动'], ['skip', '跳过']]) };
       case 'skipped': return { tone: 'muted', text: '已跳过', actions: withCap([['retry', '重试']]) };
       case 'moving': return { tone: 'accent', text: '正在移动…', actions: [] };
       case 'moved': {
@@ -328,10 +443,29 @@
     if (delta.order) {
       order = delta.order;
       const alive = new Set(order);
-      for (const id of jobs.keys()) if (!alive.has(id)) jobs.delete(id);
+      for (const id of jobs.keys()) {
+        if (!alive.has(id)) {
+          jobs.delete(id);
+          thumbCache.delete(id);
+          thumbMissing.delete(id);
+          thumbPending.delete(id);
+          thumbWaitQueue.delete(id);
+        }
+      }
       for (const id of selected) if (!alive.has(id)) selected.delete(id);
     }
     recompute();
+  }
+
+  function refreshPinnedGroups() {
+    pinnedGroups.clear();
+    for (const id of order) {
+      const job = jobs.get(id);
+      if (!job || !job.groupId) continue;
+      if (PINNED_STATES.has(job.state) || job.removing || isJobActive(job.id)) {
+        pinnedGroups.add(job.groupId);
+      }
+    }
   }
 
   function recompute() {
@@ -343,8 +477,11 @@
     const groups = new Map();
     groupMembers.clear();
     pinnedGroups.clear();
+    orderIndex.clear();
     view = [];
-    for (const id of order) {
+    for (let i = 0; i < order.length; i++) {
+      const id = order[i];
+      orderIndex.set(id, i);
       const job = jobs.get(id);
       if (!job) continue;
       if (job.groupId) {
@@ -492,13 +629,45 @@
     bar.hidden = selected.size === 0;
     if (selected.size) {
       $('selectionText').textContent = `已选择 ${selected.size} 项`;
-      let selMovable = 0, selEditable = 0;
+      let selMovable = 0, selEditable = 0, selGrouped = 0, selGroupable = 0, selGroupableGrouped = 0;
+      const groupableClasses = new Set();
+      const groupableGroups = new Set();
       for (const id of selected) {
         const j = jobs.get(id);
         if (isJobMovable(j)) selMovable++;
-        if (isJobCaptionEditable(j)) selEditable++;
+        if (isJobCaptionEditable(j)) {
+          selEditable++;
+          if (j.groupId) selGrouped++;
+        }
+        if (isJobGroupable(j)) {
+          selGroupable++;
+          groupableClasses.add(albumClassOf(j));
+          if (j.groupId) {
+            selGroupableGrouped++;
+            groupableGroups.add(j.groupId);
+          }
+        }
       }
+      const allGroupable = selGroupable === selected.size;
+      const sameSingleGroup = allGroupable && groupableGroups.size === 1 && (() => {
+        const gid = groupableGroups.values().next().value;
+        const members = groupMembers.get(gid) || [];
+        return selGroupableGrouped === selGroupable && members.length === selGroupable;
+      })();
       bar.querySelector('[data-act="edit-captions"]').disabled = busy || selEditable === 0;
+      const groupBtn = bar.querySelector('[data-act="group-selected"]');
+      if (groupBtn) {
+        let groupReason = '';
+        if (selected.size < 2) groupReason = '请至少选择 2 个文件';
+        else if (selected.size > 10) groupReason = '单组合并最多支持 10 个文件';
+        else if (!allGroupable) groupReason = '仅待上传或已中断的文件可合并';
+        else if (groupableClasses.size !== 1) groupReason = '原图文件不能与相册图或视频合并在同一组';
+        else if (sameSingleGroup) groupReason = '所选条目已在同一合并组';
+        groupBtn.disabled = busy || !!groupReason;
+        groupBtn.title = groupReason || '将所选文件合并为一条媒体组消息（2–10 项）';
+      }
+      const ungroupBtn = bar.querySelector('[data-act="ungroup-selected"]');
+      if (ungroupBtn) ungroupBtn.disabled = busy || selGrouped === 0;
       for (const act of ['move-up', 'move-down', 'move-top', 'move-bottom']) {
         bar.querySelector(`[data-act="${act}"]`).disabled = busy || selMovable === 0;
       }
@@ -507,7 +676,7 @@
       bar.querySelector('[data-act="remove-selected"]').disabled = busy;
     }
     $('addBtn').disabled = S.scanning || busy;
-    $('addBtnText').textContent = S.scanning ? '正在扫描…' : '添加视频';
+    $('addBtnText').textContent = S.scanning ? '正在扫描…' : '添加文件';
   }
 
   function renderEmpty() {
@@ -527,21 +696,23 @@
       !done && current ? el('button', { class: 'btn small primary', type: 'button', text: label, 'data-act': act }) : null);
     box.replaceChildren(el('div', { class: 'empty-card' },
       el('h2', { text: '队列是空的' }),
-      el('p', { text: '三步开始：连接 Bot、绑定频道，然后把视频文件夹加进来。' }),
+      el('p', { text: '三步开始：连接 Bot、绑定频道，然后把视频或图片加进来。' }),
       el('div', { class: 'steps' },
         step(1, connected, !connected, '连接 Telegram Bot',
           connected ? '已连接 @' + S.connection.bot : configured ? connectionSummary().title : '填写 API ID、API Hash 和 Bot Token', '去连接', 'settings'),
         step(2, bound, connected && !bound, '绑定目标频道',
           bound ? S.channel.title : '在频道里发一条验证码，自动完成绑定', '绑定频道', 'bind'),
-        step(3, false, connected && bound, '添加视频',
-          '把视频或文件夹拖进窗口，或点“添加视频”选择；按文件名顺序排队', '添加视频', 'add'))));
+        step(3, false, connected && bound, '添加文件',
+          '把视频、图片或文件夹拖进窗口，或点“添加文件”选择；按文件名顺序排队', '添加文件', 'add'))));
   }
 
   function buildRow() {
     const check = el('input', { type: 'checkbox', tabIndex: -1 });
     const grip = el('button', { class: 'row-grip', type: 'button', title: '拖动调整顺序', 'aria-label': '拖动调整顺序', text: '⋮⋮', tabIndex: -1 });
     const index = el('div', { class: 'row-index' });
+    const thumb = el('div', { class: 'row-thumb' });
     const name = el('div', { class: 'row-name' });
+    const kindBadge = el('span', { class: 'media-badge' });
     const group = el('span', { class: 'row-group', hidden: true });
     const caption = el('span', { class: 'row-caption', hidden: true });
     const status = el('span', { class: 'row-status' });
@@ -550,9 +721,9 @@
     const bar = el('div', { class: 'row-bar' }, fill);
     const actions = el('div', { class: 'row-actions' });
     const node = el('div', { class: 'row-item' },
-      el('label', { class: 'row-check' }, check), grip, index,
-      el('div', { class: 'row-body' }, name, el('div', { class: 'row-meta' }, group, caption, size, bar, status)), actions);
-    node.parts = { check, grip, index, name, group, caption, status, size, bar, fill, actions };
+      el('label', { class: 'row-check' }, check), grip, index, thumb,
+      el('div', { class: 'row-body' }, name, el('div', { class: 'row-meta' }, kindBadge, group, caption, size, bar, status)), actions);
+    node.parts = { check, grip, index, thumb, name, kindBadge, group, caption, status, size, bar, fill, actions };
     return node;
   }
 
@@ -581,7 +752,13 @@
     parts.grip.disabled = !movable;
     parts.grip.classList.toggle('off', !movable);
     parts.grip.title = movable ? '按住拖动调整顺序' : '当前状态不能调整顺序';
-    parts.index.textContent = order.length === view.length ? position + 1 : order.indexOf(job.id) + 1;
+    parts.index.textContent = order.length === view.length ? position + 1 : (orderIndex.get(job.id) ?? -1) + 1;
+    renderThumbNode(parts.thumb, job.mediaKind, job.id);
+    if (job.mediaKind === 'image') scheduleJobThumbFetch(job.id);
+    const mb = mediaBadgeInfo(job);
+    parts.kindBadge.className = mb.cls;
+    parts.kindBadge.textContent = mb.text;
+    parts.kindBadge.title = job.width && job.height ? `${job.width}×${job.height}` : mb.text;
     if (parts.name.textContent !== job.name) { parts.name.textContent = job.name; parts.name.title = job.path; }
     parts.group.hidden = !g;
     if (g) parts.group.textContent = groupCount > 1 ? `合并 #${g.seq} · ${g.index}/${g.total}` : `合并 ${g.index}/${g.total}`;
@@ -639,7 +816,7 @@
     const busy = S.move.active;
     if (q.running) {
       start.textContent = q.pauseRequested ? '立即暂停' : '暂停';
-      start.title = q.pauseRequested ? '正在等当前视频传完；点这里立即停下，之后接着传' : '立即停下，之后从停下的位置接着传';
+      start.title = q.pauseRequested ? '正在等当前文件传完；点这里立即停下，之后接着传' : '立即停下，之后从停下的位置接着传';
       start.disabled = false;
       start.dataset.act = 'pause';
       start.classList.remove('primary');
@@ -659,7 +836,7 @@
       : '队列为空';
     let activity = '';
     if (q.running && q.speed > 0) activity = speed(q.speed) + (q.etaSeconds > 0 ? ' · 剩余约 ' + duration(q.etaSeconds) : '');
-    else if (q.running && q.pauseRequested) activity = '传完当前视频后暂停';
+    else if (q.running && q.pauseRequested) activity = '传完当前文件后暂停';
     else if (q.running) activity = '正在准备…';
     else if (q.paused) activity = S.schedule.at && !S.schedule.due ? '已暂停，' + clock(S.schedule.at) + ' 继续' : '已暂停';
     else if (q.lastError) activity = q.lastError;
@@ -777,7 +954,11 @@
       root.replaceChildren(...options.map(([value, label]) =>
         el('button', { type: 'button', text: label, onclick: () => onPick(value) })));
     }
-    options.forEach(([value], index) => root.children[index].classList.toggle('active', value === current));
+    options.forEach(([value, label], index) => {
+      const btn = root.children[index];
+      if (btn.textContent !== label) btn.textContent = label;
+      btn.classList.toggle('active', value === current);
+    });
   }
   function renderSettings() {
     const s = S.settings, c = S.connection, q = S.queue;
@@ -910,77 +1091,242 @@
   // that are already queued are never added silently: the user chooses
   // between skipping them and queueing them again.
   async function chooseCandidates(scan) {
-    const ignored = scan.ignored ? `已忽略 ${scan.ignored} 个不是 MP4 的项目。` : '';
+    const ignored = scan.ignored ? `已忽略 ${scan.ignored} 个不支持的项目。` : '';
     if (!scan.candidates.length) {
-      toast('info', ignored ? ignored.replace('。', '') + '，没有可添加的视频' : '没有找到 MP4 视频（文件夹只看顶层，不进子文件夹）');
+      toast('info', ignored ? ignored.replace('。', '') + '，没有可添加的视频或图片' : '没有找到支持的视频或图片（文件夹只看顶层，不进子文件夹）');
       return;
     }
     const items = scan.candidates;
     const duplicates = items.filter((item) => item.duplicate);
     const replaceable = duplicates.filter((item) => item.replaceable).length;
     const similar = items.filter((item) => item.similar).length;
+    const hasImages = items.some((item) => item.mediaKind === 'image');
     const folders = new Set(items.map((item) => item.folder));
     const MAX_ALBUM = 10;
     let replace = false;
     let merge = false;
+    let mergeSize = MAX_ALBUM;
+    let imageMode = 'photo';
+    let restrictedAction = 'convert';
     // Probable copies start unchecked; exact duplicates follow the choice below.
     const picked = items.map((item) => !item.duplicate && !item.similar);
 
+    const candThumbs = new Map();
+    const candThumbLoaded = new Set();
+    const candThumbPending = new Set();
+    const candThumbWait = new Set();
+    let candThumbTimer = 0;
+    let candThumbInFlight = false;
+    const thumbNodes = new Map();
+    const badgeNodes = new Map();
+    const metaNodes = new Map();
+    const imgIndexes = items.flatMap((item, idx) => (item.mediaKind === 'image' ? [idx] : []));
+    let modalAlive = true;
+    let candObserver = null;
+    const flushCandThumbQueue = () => {
+      if (!modalAlive || candThumbInFlight || candThumbTimer || candThumbWait.size === 0) return;
+      candThumbTimer = setTimeout(async () => {
+        candThumbTimer = 0;
+        if (!modalAlive) return;
+        const batch = [...candThumbWait].slice(0, 24);
+        for (const idx of batch) {
+          candThumbWait.delete(idx);
+          candThumbPending.add(idx);
+        }
+        if (!batch.length) return;
+        candThumbInFlight = true;
+        try {
+          const res = await call('getThumbnails', { scanToken: scan.token, scanIndexes: batch });
+          if (!modalAlive) return;
+          for (const idx of batch) {
+            candThumbPending.delete(idx);
+            candThumbLoaded.add(idx);
+            const key = `${scan.token}:${idx}`;
+            if (res && res[key]) {
+              candThumbs.set(key, res[key]);
+              const node = thumbNodes.get(idx);
+              if (node) renderThumbNode(node, 'image', key, candThumbs);
+            }
+          }
+        } catch {
+          for (const idx of batch) candThumbPending.delete(idx);
+        } finally {
+          candThumbInFlight = false;
+        }
+        if (modalAlive && candThumbWait.size > 0) flushCandThumbQueue();
+      }, 60);
+    };
+    const scheduleCandThumb = (idx) => {
+      if (!modalAlive || candThumbLoaded.has(idx) || candThumbPending.has(idx) || candThumbWait.has(idx)) return;
+      candThumbWait.add(idx);
+      flushCandThumbQueue();
+    };
+
     const result = await openModal((box, close) => {
+      box.dataset.kind = 'scan';
       const count = el('span', { class: 'hint spacer' });
       const add = el('button', { class: 'btn primary', text: '加入队列' });
       const list = el('div', { class: 'cand-list' + (items.length >= 5 ? ' many' : '') });
       const boxes = [];
       let modeHint = null;
+      let restrictedBox = null;
+      let restrictedHint = null;
+      let imageModeHint = null;
       const selectable = (item) => (item.duplicate ? replace && item.replaceable : true);
+      const isRestricted = (item) => item.mediaKind === 'image' && (item.needsConvert || item.convertUnsupported);
+      const countGroups = (uploadItems, sizeCap) => {
+        let groups = 0, singles = 0, run = 0, curClass = '';
+        const flush = () => {
+          for (let start = 0; start < run; start += sizeCap) {
+            const n = Math.min(sizeCap, run - start);
+            if (n >= 2) groups++;
+            else singles++;
+          }
+          run = 0;
+        };
+        for (const item of uploadItems) {
+          let cls = 'visual';
+          if (item.mediaKind === 'image') {
+            if (imageMode === 'document') cls = 'document';
+            else if (isRestricted(item) && (restrictedAction === 'document' || (restrictedAction === 'convert' && item.convertUnsupported))) cls = 'document';
+          }
+          if (run > 0 && cls !== curClass) flush();
+          curClass = cls;
+          run++;
+        }
+        if (run > 0) flush();
+        return { groups, singles };
+      };
+
       const refresh = () => {
         const total = picked.filter(Boolean).length;
-        count.textContent = `已选 ${total} / ${items.length}`;
-        add.disabled = total === 0;
+        const chosen = items.filter((item, index) => picked[index] && selectable(item));
+        const chosenImages = chosen.filter((item) => item.mediaKind === 'image');
+        const restrictedPicked = chosenImages.filter(isRestricted);
+        const unsupportedPicked = restrictedPicked.filter((item) => item.convertUnsupported);
+        const convertiblePicked = restrictedPicked.filter((item) => !item.convertUnsupported);
+
+        if (imageModeHint) {
+          imageModeHint.textContent = imageMode === 'photo'
+            ? '以 Telegram 压缩相册图发送：支持聊天内大图预览与九宫格拼图，可与视频混排在同一相册。'
+            : '以无损原图文件发送：保留原始分辨率、画质与 EXIF（不受 10 MB/尺寸限制，但不可与相册图或视频混组）。';
+        }
+        if (restrictedBox) {
+          restrictedBox.hidden = !(imageMode === 'photo' && restrictedPicked.length > 0);
+          if (!restrictedBox.hidden && restrictedHint) {
+            if (restrictedAction === 'convert') {
+              const parts = [];
+              if (convertiblePicked.length) parts.push(`${convertiblePicked.length} 张将自动旋正/缩放并转为 JPG 相册图（不修改本地原文件）`);
+              if (unsupportedPicked.length) parts.push(`${unsupportedPicked.length} 张无法转成相册图（超长比例 >20:1、缺少 HEVC 解码或文件损坏），将自动改以原图文件发送`);
+              restrictedHint.textContent = parts.join('；') + '。';
+            } else if (restrictedAction === 'document') {
+              restrictedHint.textContent = `${restrictedPicked.length} 张受限图片将改以无损原图文件发送，其余合格图片仍发相册图。`;
+            } else {
+              restrictedHint.textContent = `将跳过这 ${restrictedPicked.length} 张受限图片，不加入队列。`;
+            }
+          }
+        }
+
+        const effectiveChosen = chosen.filter((item) => {
+          if (imageMode === 'photo' && restrictedAction === 'skip' && isRestricted(item)) return false;
+          return true;
+        });
+        const uploadable = effectiveChosen.filter((item) => !item.oversize);
+        const oversize = effectiveChosen.length - uploadable.length;
+
+        count.textContent = `已选 ${total} / ${items.length}` + (imageMode === 'photo' && restrictedAction === 'skip' && restrictedPicked.length ? `（跳过 ${restrictedPicked.length} 张受限）` : '');
+        add.disabled = effectiveChosen.length === 0;
         items.forEach((item, index) => {
           boxes[index].disabled = !selectable(item);
           boxes[index].checked = picked[index];
-          boxes[index].closest('.cand').classList.toggle('off', !selectable(item));
+          const restricted = isRestricted(item);
+          const willSkip = item.mediaKind === 'image' && imageMode === 'photo' && restricted && restrictedAction === 'skip';
+          boxes[index].closest('.cand').classList.toggle('off', !selectable(item) || willSkip);
+          const asDoc = item.mediaKind === 'image' && (
+            imageMode === 'document' ||
+            (restricted && (restrictedAction === 'document' || (restrictedAction === 'convert' && item.convertUnsupported)))
+          );
+          const badgeNode = badgeNodes.get(index);
+          if (badgeNode && item.mediaKind === 'image') {
+            badgeNode.className = 'media-badge ' + (asDoc ? 'is-doc' : 'is-photo');
+          }
+          const metaNode = metaNodes.get(index);
+          if (metaNode) {
+            const dims = item.width && item.height ? ` · ${item.width}×${item.height}` : '';
+            let note = '', warn = false;
+            if (item.duplicate) {
+              note = ' · 已在队列（' + (STATE_LABEL[item.duplicateState] || item.duplicateState) + '）' + (item.replaceable ? '' : '，处理中不能替换');
+              warn = true;
+            } else if (item.similar) { note = ' · 疑似重复：队列里有同名同大小的文件'; warn = true; }
+            else if (item.oversize) { note = ' · 超过上限'; warn = true; }
+            else if (item.mediaKind === 'image' && imageMode !== 'document' && item.photoIssue) {
+              if (willSkip) {
+                note = ' · 将跳过 · ' + item.photoIssue;
+              } else if (item.convertUnsupported) {
+                note = ' · 将自动改原图 · ' + item.photoIssue;
+              } else if (restrictedAction === 'document') {
+                note = ' · 将改原图 · ' + item.photoIssue;
+              } else {
+                note = ' · ' + item.photoIssue;
+              }
+              warn = true;
+            }
+            const metaText = bytes(item.size) + dims + note;
+            metaNode.className = 'meta' + (warn ? ' warn' : '');
+            metaNode.textContent = metaText;
+            metaNode.title = metaText;
+          }
         });
         if (modeHint) {
-          const chosen = items.filter((item, index) => picked[index] && selectable(item));
-          const uploadable = chosen.filter((item) => !item.oversize).length;
-          const oversize = chosen.length - uploadable;
           if (!merge) {
-            modeHint.textContent = uploadable > 0
-              ? `每个视频各发一条消息（共 ${uploadable} 条），Caption 为文件名。`
-              : '每个视频各发一条消息，Caption 为文件名。';
-          } else if (uploadable < 2) {
-            modeHint.textContent = uploadable === 1
-              ? '当前只选了 1 个可上传视频，会单独发成一条消息；超限的视频不会参与合并。'
-              : '至少选择 2 个不超过上限的视频才能合并发送。';
+            modeHint.textContent = uploadable.length > 0
+              ? `每个文件各发一条消息（共 ${uploadable.length} 条），默认 Caption 为去掉扩展名的文件名。`
+              : '每个文件各发一条消息，默认 Caption 为去掉扩展名的文件名。';
+          } else if (uploadable.length < 2) {
+            modeHint.textContent = uploadable.length === 1
+              ? '当前只选了 1 个可上传文件，会单独发成一条消息；超限文件不参与合并。'
+              : '至少选择 2 个不超过上限的文件才能合并发送。';
           } else {
-            const groups = Math.floor(uploadable / MAX_ALBUM);
-            const rem = uploadable % MAX_ALBUM;
-            const fullGroups = groups + (rem >= 2 ? 1 : 0);
-            const single = rem === 1 ? 1 : 0;
-            let summary = `${uploadable} 个视频将按顺序合并为 ${fullGroups} 条消息`;
-            if (single) summary += '，最后 1 个单独发送';
-            summary += `（每条最多 ${MAX_ALBUM} 个，默认 Caption 为同组文件名列表，加入队列后可自定义）`;
-            if (oversize > 0) summary += `；另有 ${oversize} 个超限视频不参与合并`;
+            const { groups, singles } = countGroups(uploadable, mergeSize);
+            let summary = `${uploadable.length} 个文件将按顺序`;
+            if (groups > 0) summary += `合并为 ${groups} 条消息`;
+            if (groups > 0 && singles > 0) summary += `，另 ${singles} 个单独发送`;
+            else if (groups === 0) summary += `单独发送（${singles} 条，原图与相册图/视频不可混组）`;
+            summary += `（每条最多 ${mergeSize} 个，默认 Caption 为同组文件名列表，加入队列后可自定义）`;
+            if (oversize > 0) summary += `；另有 ${oversize} 个超限文件不参与合并`;
             modeHint.textContent = summary + '。';
           }
         }
       };
+
       items.forEach((item, index) => {
         const check = el('input', { type: 'checkbox', onchange: () => { picked[index] = check.checked; refresh(); } });
         boxes.push(check);
+        const thumb = el('div', { class: 'cand-thumb' });
+        thumbNodes.set(index, thumb);
+        renderThumbNode(thumb, item.mediaKind, `${scan.token}:${index}`, candThumbs);
+        const badge = item.mediaKind === 'image'
+          ? el('span', { class: 'media-badge is-photo', text: item.format ? item.format.toUpperCase() : '图片' })
+          : el('span', { class: 'media-badge is-video', text: '视频' });
+        badgeNodes.set(index, badge);
+        const dims = item.width && item.height ? ` · ${item.width}×${item.height}` : '';
         let note = '', warn = false;
         if (item.duplicate) {
           note = ' · 已在队列（' + (STATE_LABEL[item.duplicateState] || item.duplicateState) + '）' + (item.replaceable ? '' : '，处理中不能替换');
           warn = true;
-        } else if (item.similar) { note = ' · 疑似重复：队列里有同名同大小的视频'; warn = true; }
+        } else if (item.similar) { note = ' · 疑似重复：队列里有同名同大小的文件'; warn = true; }
         else if (item.oversize) { note = ' · 超过上限'; warn = true; }
-        list.append(el('label', { class: 'cand' }, check,
-          el('span', { class: 'name', title: item.folder + ' / ' + item.name },
-            el('span', { text: item.name }),
-            folders.size > 1 ? el('span', { class: 'folder', text: item.folder.split(/[\\/]/).pop() }) : null),
-          el('span', { class: 'meta' + (warn ? ' warn' : ''), text: bytes(item.size) + note })));
+        else if (item.photoIssue) { note = ' · ' + item.photoIssue; warn = true; }
+        const meta = el('span', { class: 'meta' + (warn ? ' warn' : ''), text: bytes(item.size) + dims + note });
+        metaNodes.set(index, meta);
+        const candRow = el('label', { class: 'cand', 'data-cand-idx': String(index) }, check, thumb,
+          el('div', { class: 'cand-body' },
+            el('span', { class: 'name', title: item.folder + ' / ' + item.name },
+              badge,
+              el('span', { class: 'name-text', text: item.name }),
+              folders.size > 1 ? el('span', { class: 'folder', text: item.folder.split(/[\\/]/).pop() }) : null),
+            meta));
+        list.append(candRow);
       });
       const setAll = (value) => {
         items.forEach((item, index) => { if (selectable(item)) picked[index] = value; });
@@ -997,44 +1343,99 @@
           modes.children[0].classList.toggle('active', !replace);
           modes.children[1].classList.toggle('active', replace);
           hint.textContent = replace
-            ? '队列里的旧条目会被删除，这些视频作为新的待上传条目排到队尾。已经发送过的会再发一次，频道里会出现重复消息。'
-            : '保持队列里现有的条目不变，只添加新的视频。';
+            ? '队列里的旧条目会被删除，这些文件作为新的待上传条目排到队尾。已经发送过的会再发一次，频道里会出现重复消息。'
+            : '保持队列里现有的条目不变，只添加新的文件。';
           refresh();
         };
         modes.append(
           el('button', { type: 'button', text: '跳过重复的', onclick: () => setMode(false) }),
           el('button', { type: 'button', text: `重新加入队列（${replaceable}）`, disabled: replaceable === 0, onclick: () => setMode(true) }));
         duplicateBox = el('div', { class: 'dup-box' },
-          el('div', {}, el('b', { text: `${duplicates.length} 个视频已经在队列里。` }), '要怎么处理？'), modes, hint);
+          el('div', {}, el('b', { text: `${duplicates.length} 个文件已经在队列里。` }), '要怎么处理？'), modes, hint);
         queueMicrotask(() => setMode(false));
+      }
+
+      let imageBox = null;
+      if (hasImages) {
+        const imgModes = el('div', { class: 'segmented' });
+        imageModeHint = el('div', { class: 'hint' });
+        const setImageMode = (val) => {
+          imageMode = val;
+          imgModes.children[0].classList.toggle('active', imageMode === 'photo');
+          imgModes.children[1].classList.toggle('active', imageMode === 'document');
+          refresh();
+        };
+        imgModes.append(
+          el('button', { type: 'button', class: 'active', text: '相册图（九宫格预览）', onclick: () => setImageMode('photo') }),
+          el('button', { type: 'button', text: '原图文件（无损直传）', onclick: () => setImageMode('document') }));
+
+        const resModes = el('div', { class: 'segmented' });
+        restrictedHint = el('div', { class: 'hint' });
+        const setRestricted = (val) => {
+          restrictedAction = val;
+          resModes.children[0].classList.toggle('active', restrictedAction === 'convert');
+          resModes.children[1].classList.toggle('active', restrictedAction === 'document');
+          resModes.children[2].classList.toggle('active', restrictedAction === 'skip');
+          refresh();
+        };
+        resModes.append(
+          el('button', { type: 'button', class: 'active', text: '自动转为相册图', onclick: () => setRestricted('convert') }),
+          el('button', { type: 'button', text: '改以原图文件', onclick: () => setRestricted('document') }),
+          el('button', { type: 'button', text: '跳过受限图片', onclick: () => setRestricted('skip') }));
+        restrictedBox = el('div', { class: 'img-opts-sub', hidden: true },
+          el('div', { class: 'mode-head' }, el('b', { text: '受限图片处理' }), resModes),
+          restrictedHint);
+
+        imageBox = el('div', { class: 'img-opts-box' },
+          el('div', { class: 'mode-head' }, el('b', { text: '图片发送方式' }), imgModes),
+          imageModeHint,
+          restrictedBox);
       }
 
       let modeBox = null;
       if (items.length >= 2) {
         const sendModes = el('div', { class: 'segmented' });
+        const sizeSelect = el('select', { class: 'merge-size-select', 'aria-label': '每组上限' });
+        for (let n = 2; n <= MAX_ALBUM; n++) {
+          sizeSelect.append(el('option', { value: String(n), text: `${n} 个 / 组`, selected: n === MAX_ALBUM }));
+        }
+        sizeSelect.onchange = () => {
+          mergeSize = parseInt(sizeSelect.value, 10) || MAX_ALBUM;
+          refresh();
+        };
+        const sizeWrap = el('label', { class: 'merge-size-wrap', hidden: true }, el('span', { text: '每组最多' }), sizeSelect);
         modeHint = el('div', { class: 'hint' });
         const setSendMode = (value) => {
           merge = value;
           sendModes.children[0].classList.toggle('active', !merge);
           sendModes.children[1].classList.toggle('active', merge);
+          sizeWrap.hidden = !merge;
           refresh();
         };
         const singleBtn = el('button', { type: 'button', class: 'active', text: '单独发送', onclick: () => setSendMode(false) });
-        const mergeBtn = el('button', { type: 'button', text: `合并发送（最多 ${MAX_ALBUM} 个 / 条）`, onclick: () => setSendMode(true) });
+        const mergeBtn = el('button', { type: 'button', text: '合并发送', onclick: () => setSendMode(true) });
         sendModes.append(singleBtn, mergeBtn);
         modeBox = el('div', { class: 'mode-box' },
-          el('div', { class: 'mode-head' }, el('b', { text: '发送方式' }), sendModes),
+          el('div', { class: 'mode-head' }, el('b', { text: '发送方式' }), sendModes, sizeWrap),
           modeHint);
       }
 
-      add.onclick = () => close({ indexes: picked.flatMap((value, index) => (value ? [index] : [])), replace, merge });
+      add.onclick = () => close({
+        indexes: picked.flatMap((value, index) => (value ? [index] : [])),
+        replace,
+        merge,
+        mergeSize,
+        imageMode,
+        restrictedAction,
+      });
       box.append(
-        el('div', { class: 'modal-head', text: '选择要加入队列的视频' }),
+        el('div', { class: 'modal-head', text: '选择要加入队列的文件' }),
         el('div', { class: 'modal-body plain cand-modal' },
           el('div', { class: 'hint', text: scan.source + (ignored ? ' · ' + ignored : ''), title: scan.source }),
           duplicateBox,
+          imageBox,
           modeBox,
-          similar ? el('div', { class: 'hint', text: `${similar} 个疑似重复的视频默认没有勾选，确认不是同一个再勾上。` }) : null,
+          similar ? el('div', { class: 'hint', text: `${similar} 个疑似重复的文件默认没有勾选，确认不是同一个再勾上。` }) : null,
           el('div', { class: 'quick' },
             el('button', { class: 'btn small', type: 'button', text: '全选', onclick: () => setAll(true) }),
             el('button', { class: 'btn small', type: 'button', text: '全不选', onclick: () => setAll(false) })),
@@ -1042,9 +1443,41 @@
         el('div', { class: 'modal-foot' }, count,
           el('button', { class: 'btn', text: '取消', onclick: () => close(null) }), add));
       refresh();
+      if (imgIndexes.length) {
+        if (typeof IntersectionObserver === 'function') {
+          candObserver = new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+              if (!entry.isIntersecting) continue;
+              const idx = parseInt(entry.target.dataset.candIdx, 10);
+              if (!isNaN(idx)) scheduleCandThumb(idx);
+              candObserver.unobserve(entry.target);
+            }
+          }, { root: list, rootMargin: '200px' });
+          for (const idx of imgIndexes) {
+            const row = list.querySelector(`.cand[data-cand-idx="${idx}"]`);
+            if (row) candObserver.observe(row);
+          }
+        } else {
+          for (const idx of imgIndexes.slice(0, 24)) scheduleCandThumb(idx);
+        }
+      }
     }, { wide: true });
-    if (result) await run('addCandidates', { token: scan.token, indexes: result.indexes, replaceDuplicates: result.replace, merge: !!result.merge });
-    else call('discardScan', { token: scan.token }).catch(() => {});
+    modalAlive = false;
+    if (candThumbTimer) { clearTimeout(candThumbTimer); candThumbTimer = 0; }
+    if (candObserver) { candObserver.disconnect(); candObserver = null; }
+    if (result) {
+      await run('addCandidates', {
+        token: scan.token,
+        indexes: result.indexes,
+        replaceDuplicates: result.replace,
+        merge: !!result.merge,
+        mergeSize: result.mergeSize || MAX_ALBUM,
+        imageMode: result.imageMode || 'photo',
+        restrictedAction: result.restrictedAction || 'convert',
+      });
+    } else {
+      call('discardScan', { token: scan.token }).catch(() => {});
+    }
   }
 
   async function scheduleDialog() {
@@ -1074,7 +1507,7 @@
         el('div', { class: 'modal-head', text: '定时开始上传' }),
         el('div', { class: 'modal-body plain' },
           el('p', { text: (S.queue.running
-            ? '上传会立即暂停，到点后自动继续（正在传的视频尽量从停下的位置接着传）。'
+            ? '上传会立即暂停，到点后自动继续（正在传的文件尽量从停下的位置接着传）。'
             : S.queue.paused ? '到点后自动继续上传。' : '到点后自动开始上传。')
             + '应用需要保持打开；退出后计划会保留，下次打开时恢复。' }),
           el('div', { class: 'quick' }, ...quick.map(([label, make]) =>
@@ -1114,15 +1547,15 @@
       const option = (label, count, value) => el('button', { class: 'menu-item', type: 'button', disabled: count === 0, onclick: () => close(value) },
         el('span', { text: label }), el('span', { class: 'count', text: String(count) }));
       box.append(
-        el('div', { class: 'modal-head', text: '移动视频文件到指定文件夹' }),
+        el('div', { class: 'modal-head', text: '移动文件到指定文件夹' }),
         el('div', { class: 'modal-body plain' },
           el('p', { text: '将对应条目的源文件移动到新的文件夹，并保留队列记录，不覆盖目标目录里的同名文件。' }),
           el('div', { class: 'option-list' },
             option('所选任务', m.selected, 'selected'),
-            option('超限的视频', m.oversize, 'oversize'),
+            option('超限的文件', m.oversize, 'oversize'),
             option('失败的任务', m.failed, 'failed'),
             option('需处理的任务（超限 / 失败 / 已取消 / 已跳过）', m.attention, 'attention'),
-            option('已发送的视频', m.sent, 'sent'),
+            option('已发送的文件', m.sent, 'sent'),
             option('全部可移动的任务', m.all, 'all'))),
         el('div', { class: 'modal-foot' }, el('button', { class: 'btn', text: '关闭', onclick: () => close(null) })));
     });
@@ -1135,7 +1568,7 @@
     const active = ids.some((id) => isJobActive(id));
     const ok = await confirmBox({
       title: `从队列删除 ${ids.length} 个条目？`,
-      body: '只是从本地队列里移除，不会删除磁盘上的视频，也不会删除频道里已发送的消息。'
+      body: '只是从本地队列里移除，不会删除磁盘上的文件，也不会删除频道里已发送的消息。'
         + (active ? '\n\n正在上传的那个会先取消，安全结束后再删除。' : ''),
       ok: '删除', danger: true,
     });
@@ -1166,7 +1599,7 @@
         const customMember = members.find((m) => m.captionCustom);
         targets.push({
           editId: members[0].id,
-          title: `合并组（${members.length} 个视频）`,
+          title: `合并组（${members.length} 个文件）`,
           subtitle: members.map((m) => m.name).slice(0, 3).join(' / ') + (members.length > 3 ? ` 等 ${members.length} 个` : ''),
           defaultCaption,
           initialCustom: !!customMember,
@@ -1307,7 +1740,8 @@
           return targets.map((t, i) => ({
             id: t.editId,
             custom: true,
-            caption: tpl.replace(/\{name\}/g, t.defaultCaption).replace(/\{index\}/g, String(i + 1)).replace(/\{total\}/g, String(targets.length)),
+            caption: tpl.replace(/\{(name|index|total)\}/g, (_, k) =>
+              k === 'name' ? t.defaultCaption : k === 'index' ? String(i + 1) : String(targets.length)),
           }));
         }
         if (mode === 'transform') {
@@ -1367,7 +1801,7 @@
       box.append(
         el('div', { class: 'modal-head', text: `批量编辑 Caption（${targets.length} 条消息）` }),
         el('div', { class: 'modal-body plain caption-modal' },
-          el('p', { class: 'hint', text: '支持统一模板、批量添加前后缀/查找替换，或逐条修改；合并发送的视频组会作为一个整体设置。' }),
+          el('p', { class: 'hint', text: '支持统一模板、批量添加前后缀/查找替换，或逐条修改；合并发送的媒体组会作为一个整体设置。' }),
           modes,
           tplPane, trPane, indPane),
         el('div', { class: 'modal-foot' },
@@ -1404,6 +1838,8 @@
     'move-oversize': () => run('moveJobs', { mode: 'oversize', ids: [] }),
     'pause-after': () => run('pause', { finishCurrent: true }),
     'edit-captions': () => captionDialog(order.filter((id) => selected.has(id))),
+    'group-selected': () => run('groupJobs', { ids: order.filter((id) => selected.has(id) && isJobGroupable(jobs.get(id))) }),
+    'ungroup-selected': () => run('ungroupJobs', { ids: order.filter((id) => selected.has(id) && isJobCaptionEditable(jobs.get(id))) }),
     'move-up': () => reorderSelected('up'),
     'move-down': () => reorderSelected('down'),
     'move-top': () => reorderSelected('top'),
@@ -1431,10 +1867,10 @@
       case 'retry': return run('retryJob', { id });
       case 'skip': return run('skipJob', { id });
       case 'retry-confirm':
-        if (await confirmBox({ title: '重新上传这个视频？', body: '请先到频道里确认它确实没有出现；否则可能产生重复消息。', ok: '重新上传' })) run('retryJob', { id });
+        if (await confirmBox({ title: '重新上传这个文件？', body: '请先到频道里确认它确实没有出现；否则可能产生重复消息。', ok: '重新上传' })) run('retryJob', { id });
         return;
       case 'mark-sent':
-        if (await confirmBox({ title: '标记为已发送？', body: '只在你已经在频道里看到这条视频时使用。', ok: '标记为已发送' })) run('markSent', { id });
+        if (await confirmBox({ title: '标记为已发送？', body: '只在你已经在频道里看到这条消息时使用。', ok: '标记为已发送' })) run('markSent', { id });
         return;
     }
   }
@@ -1452,7 +1888,7 @@
       item(S.queue.running ? '取消并清空队列' : '清空队列', order.length, async () => {
         const ok = await confirmBox({
           title: `清空队列里的 ${order.length} 个条目？`,
-          body: '不会删除磁盘文件或频道消息。' + (S.queue.running ? '\n\n正在上传的视频会先取消；提交结果未知的任务会保留为“待确认”。' : ''),
+          body: '不会删除磁盘文件或频道消息。' + (S.queue.running ? '\n\n正在上传的文件会先取消；提交结果未知的任务会保留为“待确认”。' : ''),
           ok: '清空', danger: true,
         });
         if (ok && await run('clearQueue')) { selected.clear(); recompute(); }
@@ -1472,7 +1908,14 @@
   function onEvent(event, payload) {
     if (!ready) { queued.push([event, payload]); return; }
     switch (event) {
-      case 'state': S = payload; renderAll(); break;
+      case 'state': {
+        const prevActive = S && S.queue ? (S.queue.activeId || '') + '|' + (Array.isArray(S.queue.activeIds) ? S.queue.activeIds.join(',') : '') : '';
+        S = payload;
+        const nextActive = S && S.queue ? (S.queue.activeId || '') + '|' + (Array.isArray(S.queue.activeIds) ? S.queue.activeIds.join(',') : '') : '';
+        if (prevActive !== nextActive) refreshPinnedGroups();
+        renderAll();
+        break;
+      }
       case 'jobs': applyJobs(payload); break;
       case 'progress': {
         const job = jobs.get(payload.id);
@@ -1480,16 +1923,26 @@
         S.queue.doneBytes = payload.doneBytes; S.queue.totalBytes = payload.totalBytes;
         S.queue.speed = payload.queueSpeed; S.queue.etaSeconds = payload.etaSeconds;
         const node = rows.get(payload.id);
-        if (node && job) paintRow(node, job, view.indexOf(payload.id));
+        const pos = view.indexOf(payload.id);
+        if (node && job && pos >= 0) paintRow(node, job, pos);
         renderTransport();
         break;
       }
       case 'toast': toast(payload.kind, payload.text); break;
       case 'channel-bound':
-        for (const box of document.querySelectorAll('.modal[data-kind="bind"]')) box.parentNode.remove();
+        for (const box of document.querySelectorAll('.modal[data-kind="bind"]')) {
+          if (typeof box._close === 'function') box._close(null);
+          else box.parentNode.remove();
+        }
         toast('success', '频道绑定成功：' + payload.title);
         break;
-      case 'scan': chooseCandidates(payload); break;
+      case 'scan':
+        for (const box of document.querySelectorAll('.modal[data-kind="scan"]')) {
+          if (typeof box._close === 'function') box._close(null);
+          else box.parentNode.remove();
+        }
+        chooseCandidates(payload);
+        break;
       case 'confirm-quit': confirmQuit(payload); break;
       case 'log':
         logs.push(payload);
@@ -1513,7 +1966,7 @@
     const ok = await confirmBox({
       title: uploading ? '退出并取消上传？' : '退出应用？',
       body: uploading
-        ? '还有视频正在上传。退出会取消当前和排队中的上传，已经发送的消息不受影响。'
+        ? '还有文件正在上传。退出会取消当前和排队中的上传，已经发送的消息不受影响。'
         : `定时计划（${clock(payload.at)}）会保留，但应用退出期间不会自动开始，下次打开时恢复。`,
       ok: '退出', danger: uploading,
     });
@@ -1573,7 +2026,7 @@
     $('bindBtn').onclick = bindChannel;
     $('logsBtn').onclick = () => run('openLogs');
     $('cancelAllBtn').onclick = async () => {
-      if (await confirmBox({ title: '立即取消全部上传？', body: '会中断当前视频并取消所有还没发送的视频；已经发送的消息不受影响。之后可以用“重置任务”恢复。', ok: '全部取消', danger: true })) run('cancelAll');
+      if (await confirmBox({ title: '立即取消全部上传？', body: '会中断当前文件并取消所有还没发送的文件；已经发送的消息不受影响。之后可以用“重置任务”恢复。', ok: '全部取消', danger: true })) run('cancelAll');
     };
     // Both limit inputs take MB/s; empty or 0 removes the limit.
     const submitLimit = (input) => (event) => {
@@ -1789,7 +2242,7 @@
       endDrag();
       if (!files) return;
       if (typeof window.__tvuDropFiles === 'function') {
-        if (!window.__tvuDropFiles(event.dataTransfer.files)) toast('error', '系统的 WebView2 版本太旧，不支持拖入；请用“添加视频”按钮');
+        if (!window.__tvuDropFiles(event.dataTransfer.files)) toast('error', '系统的 WebView2 版本太旧，不支持拖入；请用“添加文件”按钮');
       } else if (!native) {
         toast('info', '浏览器预览拿不到文件路径；请在应用窗口里拖入');
       }

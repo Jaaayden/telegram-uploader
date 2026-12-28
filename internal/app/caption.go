@@ -43,7 +43,8 @@ func TruncateCaption(s string, maxUnits int) string {
 	limit := maxUnits - 1
 	units := 0
 	cut := 0
-	for idx, r := range s {
+	for cut < len(s) {
+		r, size := utf8.DecodeRuneInString(s[cut:])
 		w := 1
 		if r > 0xFFFF {
 			w = 2
@@ -52,7 +53,7 @@ func TruncateCaption(s string, maxUnits int) string {
 			break
 		}
 		units += w
-		cut = idx + utf8.RuneLen(r)
+		cut += size
 	}
 	return s[:cut] + "…"
 }

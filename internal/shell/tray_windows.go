@@ -13,7 +13,7 @@ import (
 
 // windowClassName is shared by the window and by a second launch looking for
 // the running instance.
-const windowClassName = "TelegramVideoUploaderWindow"
+const windowClassName = "TelegramUploaderWindow"
 
 const (
 	wmNull          = 0x0000
@@ -96,7 +96,7 @@ var (
 
 	// Messages every instance registers under the same name, so a second
 	// launch can talk to the first and the shell can announce its restart.
-	showRequestMessage = sync.OnceValue(func() uint32 { return registerMessage("TelegramVideoUploader.ShowWindow") })
+	showRequestMessage = sync.OnceValue(func() uint32 { return registerMessage("TelegramUploader.ShowWindow") })
 	taskbarCreated     = sync.OnceValue(func() uint32 { return registerMessage("TaskbarCreated") })
 
 	singleInstanceMutex windows.Handle
@@ -259,7 +259,16 @@ func AcquireSingleInstance(name string) bool {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return false
+	// The first instance may have exited right after timing out; try once more
+	// before assuming it is still alive without a visible window yet.
+	if handle, err = windows.CreateMutex(nil, false, mutexName); err == nil {
+		singleInstanceMutex = handle
+		return false
+	}
+	if handle != 0 {
+		_ = windows.CloseHandle(handle)
+	}
+	return errors.Is(err, errorAlreadyExists)
 }
 
 // SelfTestBackground checks the background behaviour of a running window:

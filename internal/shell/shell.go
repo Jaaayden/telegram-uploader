@@ -85,15 +85,23 @@ type Window interface {
 	Close()
 }
 
+func startDetached(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
 // OpenPath reveals a local directory in the system file manager.
 func OpenPath(path string) error {
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("/usr/bin/open", path).Start()
+		return startDetached(exec.Command("/usr/bin/open", path))
 	case "windows":
-		return exec.Command("explorer.exe", path).Start()
+		return startDetached(exec.Command("explorer.exe", path))
 	default:
-		return exec.Command("xdg-open", path).Start()
+		return startDetached(exec.Command("xdg-open", path))
 	}
 }
 
@@ -101,10 +109,10 @@ func OpenPath(path string) error {
 func OpenURL(url string) error {
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("/usr/bin/open", url).Start()
+		return startDetached(exec.Command("/usr/bin/open", url))
 	case "windows":
-		return exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url).Start()
+		return startDetached(exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url))
 	default:
-		return exec.Command("xdg-open", url).Start()
+		return startDetached(exec.Command("xdg-open", url))
 	}
 }

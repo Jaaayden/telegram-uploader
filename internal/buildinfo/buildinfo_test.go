@@ -51,7 +51,7 @@ func TestInfoPlistUsesVersionPlaceholders(t *testing.T) {
 	if strings.Count(string(data), "@VERSION@") != 2 {
 		t.Fatal("Info.plist must use @VERSION@ for both version keys")
 	}
-	if !strings.Contains(string(data), "com.jayden.telegramvideouploader") {
+	if !strings.Contains(string(data), "com.jayden.telegramuploader") {
 		t.Fatal("Info.plist lost the bundle identifier")
 	}
 }

@@ -8,21 +8,26 @@ import (
 	"github.com/Jaaayden/telegram-uploader/internal/model"
 )
 
-func (c *Controller) persistJobMutation(id string, before model.Job, revision uint64) error {
-	if err := c.persist(); err != nil {
-		c.mu.Lock()
-		if c.queueRevision == revision {
-			if index := findJobIndexLocked(c.jobs, id); index >= 0 {
-				c.jobs[index] = before
-				c.queueRevision++
-				c.notifyLocked()
-			}
-		}
-		c.mu.Unlock()
-		c.setPersistenceError(err)
-		return err
+func hasLockedGroupSibling(jobs []model.Job, groupID, excludeID string, activeSet, pendingRemoval map[string]struct{}) bool {
+	if groupID == "" {
+		return false
 	}
-	return nil
+	for i := range jobs {
+		j := jobs[i]
+		if j.ID == excludeID || j.GroupID != groupID {
+			continue
+		}
+		if _, active := activeSet[j.ID]; active {
+			return true
+		}
+		if _, pending := pendingRemoval[j.ID]; pending {
+			return true
+		}
+		if isPinnedState(j.State) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Controller) CancelJob(id string) error {
@@ -56,7 +61,7 @@ func (c *Controller) CancelJob(id string) error {
 		c.mu.Unlock()
 		return errors.New("该任务正在合并提交中，不能单独取消")
 	}
-	if len(c.activeBatch) > 0 && c.isActiveLocked(id) && c.jobs[index].State == model.JobSending {
+	if len(c.activeBatch) > 0 && c.isActiveLocked(id) {
 		c.mu.Unlock()
 		return errors.New("该任务正在合并提交中，不能单独取消")
 	}
@@ -74,21 +79,62 @@ func (c *Controller) CancelJob(id string) error {
 	}
 	switch c.jobs[index].State {
 	case model.JobQueued, model.JobInterrupted, model.JobFailed, model.JobSkipped:
-		before := c.jobs[index]
-		c.jobs[index].State = model.JobCancelled
-		c.jobs[index].Error = ""
-		if c.jobs[index].Staged != nil {
-			c.jobs[index].Staged = nil
-			c.jobs[index].Uploaded = 0
-		}
-		c.queueRevision++
-		revision := c.queueRevision
-		c.notifyLocked()
 		c.mu.Unlock()
-		return c.persistJobMutation(id, before, revision)
 	default:
 		c.mu.Unlock()
 		return errors.New("该任务已经结束或等待人工确认")
+	}
+
+	if !c.opMu.TryLock() {
+		return errors.New("扫描或移动操作正在进行，请稍后重试")
+	}
+	defer c.opMu.Unlock()
+	c.cancelLookaheadForJobs(map[string]struct{}{id: {}})
+	for {
+		c.mu.RLock()
+		nextJobs := cloneJobsForPersistence(c.jobs)
+		revision := c.queueRevision
+		channel := c.channel
+		paused := c.paused
+		folder := c.folder
+		activeSet := c.activeIDSetLocked()
+		pendingRemoval := make(map[string]struct{}, len(c.pendingRemoval))
+		for pid := range c.pendingRemoval {
+			pendingRemoval[pid] = struct{}{}
+		}
+		c.mu.RUnlock()
+
+		idx := findJobIndexLocked(nextJobs, id)
+		if idx < 0 {
+			return errors.New("没有找到上传任务")
+		}
+		if _, pending := pendingRemoval[id]; pending {
+			return errors.New("该任务正在取消并删除")
+		}
+		if _, active := activeSet[id]; active {
+			return errors.New("该任务正在上传，请重新取消")
+		}
+		switch nextJobs[idx].State {
+		case model.JobQueued, model.JobInterrupted, model.JobFailed, model.JobSkipped:
+			nextJobs[idx].State = model.JobCancelled
+			nextJobs[idx].Error = ""
+			if nextJobs[idx].Staged != nil {
+				nextJobs[idx].Staged = nil
+				nextJobs[idx].Uploaded = 0
+			}
+		default:
+			return errors.New("该任务已经结束或等待人工确认")
+		}
+		if err := c.persistCandidate(nextJobs, channel, paused, revision); err != nil {
+			if errors.Is(err, errQueueChanged) {
+				continue
+			}
+			c.setPersistenceError(err)
+			return err
+		}
+		if c.commitCandidate(nextJobs, folder, revision) {
+			return nil
+		}
 	}
 }
 
@@ -140,7 +186,7 @@ func (c *Controller) CancelAll() error {
 		}
 
 		var cancel context.CancelFunc
-		var lookaheadCancel context.CancelFunc
+		var lookaheadCancels []context.CancelFunc
 		c.mu.Lock()
 		if c.queueRevision != revision {
 			c.mu.Unlock()
@@ -156,13 +202,14 @@ func (c *Controller) CancelAll() error {
 		c.pauseRequested = false
 		c.cancelAllRequested = true
 		cancel = c.allCancel
-		lookaheadCancel = c.lookaheadCancel
+		lookaheadCancels = c.takeAllLookaheadCancelsLocked()
+		clear(c.lookaheads)
 		c.queueRevision++
 		c.lastError = ""
 		c.notifyLocked()
 		c.mu.Unlock()
-		if lookaheadCancel != nil {
-			lookaheadCancel()
+		for _, fn := range lookaheadCancels {
+			fn()
 		}
 		if cancel != nil {
 			cancel()
@@ -172,82 +219,156 @@ func (c *Controller) CancelAll() error {
 }
 
 func (c *Controller) Retry(id string) error {
-	c.mu.Lock()
-	index := findJobIndexLocked(c.jobs, id)
-	if index < 0 {
-		c.mu.Unlock()
-		return errors.New("没有找到上传任务")
+	if !c.opMu.TryLock() {
+		return errors.New("扫描或移动操作正在进行，请稍后重试")
 	}
-	if _, pending := c.pendingRemoval[id]; pending {
-		c.mu.Unlock()
-		return errors.New("该任务正在取消并删除")
-	}
-	if c.isActiveLocked(c.jobs[index].ID) && (c.jobs[index].State == model.JobUploading || c.jobs[index].State == model.JobSending) {
-		c.mu.Unlock()
-		return errors.New("当前上传任务不能重试，请先取消")
-	}
-	switch c.jobs[index].State {
-	case model.JobFailed, model.JobInterrupted, model.JobCancelled, model.JobSkipped, model.JobConfirming:
-		before := c.jobs[index]
-		resetPendingJobProgress(&c.jobs[index])
-		c.jobs[index].State = model.JobQueued
-		c.queueRevision++
+	defer c.opMu.Unlock()
+	for {
+		c.mu.RLock()
+		nextJobs := cloneJobsForPersistence(c.jobs)
 		revision := c.queueRevision
-		c.lastError = ""
-		c.notifyLocked()
-		c.mu.Unlock()
-		return c.persistJobMutation(id, before, revision)
-	default:
-		c.mu.Unlock()
-		return errors.New("该任务当前不能重试")
+		channel := c.channel
+		paused := c.paused
+		folder := c.folder
+		activeSet := c.activeIDSetLocked()
+		pendingRemoval := make(map[string]struct{}, len(c.pendingRemoval))
+		for pid := range c.pendingRemoval {
+			pendingRemoval[pid] = struct{}{}
+		}
+		c.mu.RUnlock()
+
+		index := findJobIndexLocked(nextJobs, id)
+		if index < 0 {
+			return errors.New("没有找到上传任务")
+		}
+		if _, pending := pendingRemoval[id]; pending {
+			return errors.New("该任务正在取消并删除")
+		}
+		if _, active := activeSet[id]; active && (nextJobs[index].State == model.JobUploading || nextJobs[index].State == model.JobSending) {
+			return errors.New("当前上传任务不能重试，请先取消")
+		}
+		switch nextJobs[index].State {
+		case model.JobFailed, model.JobInterrupted, model.JobCancelled, model.JobSkipped, model.JobConfirming:
+			resetPendingJobProgress(&nextJobs[index])
+			nextJobs[index].State = model.JobQueued
+			if hasLockedGroupSibling(nextJobs, nextJobs[index].GroupID, nextJobs[index].ID, activeSet, pendingRemoval) {
+				nextJobs[index].GroupID = ""
+			}
+			protected := make(map[string]struct{}, len(activeSet)+len(pendingRemoval))
+			for pid := range activeSet {
+				protected[pid] = struct{}{}
+			}
+			for pid := range pendingRemoval {
+				protected[pid] = struct{}{}
+			}
+			cleanupSingleMemberEditableGroups(nextJobs, protected)
+		default:
+			return errors.New("该任务当前不能重试")
+		}
+		if err := c.persistCandidate(nextJobs, channel, paused, revision); err != nil {
+			if errors.Is(err, errQueueChanged) {
+				continue
+			}
+			c.setPersistenceError(err)
+			return err
+		}
+		if c.commitCandidate(nextJobs, folder, revision) {
+			return nil
+		}
 	}
 }
 
 func (c *Controller) Skip(id string) error {
-	c.mu.Lock()
-	index := findJobIndexLocked(c.jobs, id)
-	if _, pending := c.pendingRemoval[id]; pending {
-		c.mu.Unlock()
-		return errors.New("该任务正在取消并删除")
+	if !c.opMu.TryLock() {
+		return errors.New("扫描或移动操作正在进行，请稍后重试")
 	}
-	if index >= 0 && !c.isActiveLocked(c.jobs[index].ID) && (c.jobs[index].State == model.JobFailed || c.jobs[index].State == model.JobConfirming) {
-		before := c.jobs[index]
-		c.jobs[index].State = model.JobSkipped
-		c.jobs[index].Error = ""
-		c.jobs[index].Note = ""
-		c.jobs[index].Staged = nil
-		c.queueRevision++
+	defer c.opMu.Unlock()
+	for {
+		c.mu.RLock()
+		nextJobs := cloneJobsForPersistence(c.jobs)
 		revision := c.queueRevision
-		c.notifyLocked()
-		c.mu.Unlock()
-		return c.persistJobMutation(id, before, revision)
+		channel := c.channel
+		paused := c.paused
+		folder := c.folder
+		activeSet := c.activeIDSetLocked()
+		pendingRemoval := make(map[string]struct{}, len(c.pendingRemoval))
+		for pid := range c.pendingRemoval {
+			pendingRemoval[pid] = struct{}{}
+		}
+		c.mu.RUnlock()
+
+		index := findJobIndexLocked(nextJobs, id)
+		if index < 0 {
+			return errors.New("该任务当前不能跳过")
+		}
+		if _, pending := pendingRemoval[id]; pending {
+			return errors.New("该任务正在取消并删除")
+		}
+		_, isActive := activeSet[id]
+		if isActive || (nextJobs[index].State != model.JobFailed && nextJobs[index].State != model.JobConfirming) {
+			return errors.New("该任务当前不能跳过")
+		}
+		nextJobs[index].State = model.JobSkipped
+		nextJobs[index].Error = ""
+		nextJobs[index].Note = ""
+		nextJobs[index].Staged = nil
+		if err := c.persistCandidate(nextJobs, channel, paused, revision); err != nil {
+			if errors.Is(err, errQueueChanged) {
+				continue
+			}
+			c.setPersistenceError(err)
+			return err
+		}
+		if c.commitCandidate(nextJobs, folder, revision) {
+			return nil
+		}
 	}
-	c.mu.Unlock()
-	return errors.New("该任务当前不能跳过")
 }
 
 func (c *Controller) MarkSent(id string) error {
-	c.mu.Lock()
-	index := findJobIndexLocked(c.jobs, id)
-	if _, pending := c.pendingRemoval[id]; pending {
-		c.mu.Unlock()
-		return errors.New("该任务正在取消并删除")
+	if !c.opMu.TryLock() {
+		return errors.New("扫描或移动操作正在进行，请稍后重试")
 	}
-	if index >= 0 && c.jobs[index].State == model.JobConfirming {
-		before := c.jobs[index]
-		now := time.Now()
-		c.jobs[index].State = model.JobSent
-		c.jobs[index].Uploaded = c.jobs[index].Size
-		c.jobs[index].CompletedAt = &now
-		c.jobs[index].Error = ""
-		c.jobs[index].Note = ""
-		c.jobs[index].Staged = nil
-		c.queueRevision++
+	defer c.opMu.Unlock()
+	for {
+		c.mu.RLock()
+		nextJobs := cloneJobsForPersistence(c.jobs)
 		revision := c.queueRevision
-		c.notifyLocked()
-		c.mu.Unlock()
-		return c.persistJobMutation(id, before, revision)
+		channel := c.channel
+		paused := c.paused
+		folder := c.folder
+		pendingRemoval := make(map[string]struct{}, len(c.pendingRemoval))
+		for pid := range c.pendingRemoval {
+			pendingRemoval[pid] = struct{}{}
+		}
+		c.mu.RUnlock()
+
+		index := findJobIndexLocked(nextJobs, id)
+		if index < 0 {
+			return errors.New("该任务不处于待确认状态")
+		}
+		if _, pending := pendingRemoval[id]; pending {
+			return errors.New("该任务正在取消并删除")
+		}
+		if nextJobs[index].State != model.JobConfirming {
+			return errors.New("该任务不处于待确认状态")
+		}
+		now := time.Now()
+		nextJobs[index].State = model.JobSent
+		nextJobs[index].Uploaded = nextJobs[index].Size
+		nextJobs[index].CompletedAt = &now
+		nextJobs[index].Error = ""
+		nextJobs[index].Note = ""
+		nextJobs[index].Staged = nil
+		if err := c.persistCandidate(nextJobs, channel, paused, revision); err != nil {
+			if errors.Is(err, errQueueChanged) {
+				continue
+			}
+			c.setPersistenceError(err)
+			return err
+		}
+		if c.commitCandidate(nextJobs, folder, revision) {
+			return nil
+		}
 	}
-	c.mu.Unlock()
-	return errors.New("该任务不处于待确认状态")
 }

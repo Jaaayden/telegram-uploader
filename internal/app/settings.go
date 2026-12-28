@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/Jaaayden/telegram-uploader/internal/fsutil"
 	tgtransport "github.com/Jaaayden/telegram-uploader/internal/telegram"
@@ -15,7 +17,16 @@ const settingsSchemaVersion = 1
 
 // DataDirEnv overrides the application data directory. It exists for
 // development, demos and automated smoke tests; end users never need it.
-const DataDirEnv = "TVU_DATA_DIR"
+const DataDirEnv = "TU_DATA_DIR"
+
+// LegacyDataDirEnv is the previous environment variable name kept for backward
+// compatibility.
+const LegacyDataDirEnv = "TVU_DATA_DIR"
+
+const (
+	appDataDirName       = "TelegramUploader"
+	legacyAppDataDirName = "TelegramVideoUploader"
+)
 
 type Paths struct {
 	Root     string
@@ -27,11 +38,18 @@ type Paths struct {
 func DefaultPaths() (Paths, error) {
 	root := os.Getenv(DataDirEnv)
 	if root == "" {
+		root = os.Getenv(LegacyDataDirEnv)
+	}
+	if root == "" {
 		configDir, err := os.UserConfigDir()
 		if err != nil {
 			return Paths{}, fmt.Errorf("读取系统配置目录失败：%w", err)
 		}
-		root = filepath.Join(configDir, "TelegramVideoUploader")
+		root = filepath.Join(configDir, appDataDirName)
+		legacyRoot := filepath.Join(configDir, legacyAppDataDirName)
+		if err := migrateLegacyDataDir(legacyRoot, root); err != nil {
+			return Paths{}, fmt.Errorf("迁移旧版应用数据目录失败：%w", err)
+		}
 	}
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return Paths{}, fmt.Errorf("创建应用数据目录失败：%w", err)
@@ -45,6 +63,84 @@ func DefaultPaths() (Paths, error) {
 		Queue:    filepath.Join(root, "queue.json"),
 		Session:  filepath.Join(root, "telegram-session.enc"),
 	}, nil
+}
+
+func isEmptyDir(path string) bool {
+	entries, err := os.ReadDir(path)
+	return err == nil && len(entries) == 0
+}
+
+func migrateLegacyDataDir(legacyRoot, newRoot string) error {
+	info, err := os.Stat(legacyRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	if newInfo, statErr := os.Stat(newRoot); statErr == nil {
+		if !newInfo.IsDir() || !isEmptyDir(newRoot) {
+			return nil
+		}
+		// Remove empty destination directory so Rename can succeed atomically.
+		_ = os.Remove(newRoot)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+
+	var renameErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		renameErr = os.Rename(legacyRoot, newRoot)
+		if renameErr == nil {
+			return nil
+		}
+		if attempt < 4 {
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	// Fallback (e.g. WebView2 still holding a lock on legacy webview/ cache):
+	// copy durable core files into newRoot and skip replaceable browser caches.
+	if err := os.MkdirAll(newRoot, 0o700); err != nil {
+		return renameErr
+	}
+	for _, name := range []string{"settings.json", "queue.json", "telegram-session.enc"} {
+		src := filepath.Join(legacyRoot, name)
+		if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err := copyFileAtomic(src, filepath.Join(newRoot, name), 0o600); err != nil {
+			return err
+		}
+	}
+	legacyLogs := filepath.Join(legacyRoot, "logs")
+	if entries, err := os.ReadDir(legacyLogs); err == nil {
+		newLogs := filepath.Join(newRoot, "logs")
+		if os.MkdirAll(newLogs, 0o700) == nil {
+			for _, entry := range entries {
+				if entry.IsDir() {
+					continue
+				}
+				_ = copyFileAtomic(filepath.Join(legacyLogs, entry.Name()), filepath.Join(newLogs, entry.Name()), 0o600)
+			}
+		}
+	}
+	return nil
+}
+
+func copyFileAtomic(src, dst string, perm os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return err
+	}
+	return fsutil.AtomicWriteFile(dst, data, perm)
 }
 
 type Settings struct {

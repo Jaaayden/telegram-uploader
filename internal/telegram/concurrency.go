@@ -297,7 +297,11 @@ func (c *concurrencyController) RecordPart(bytes int, rtt time.Duration) {
 	}
 	c.winBytes += int64(bytes)
 	c.winParts++
-	c.winRTTSum += rtt
+	if rtt < autoMaxSaneRTT {
+		c.winRTTSum += rtt
+	} else {
+		c.winRTTSum += autoMaxSaneRTT
+	}
 	if c.inFlight > c.winMaxInFlight {
 		c.winMaxInFlight = c.inFlight
 	}

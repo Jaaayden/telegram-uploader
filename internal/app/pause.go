@@ -27,9 +27,7 @@ func (c *Controller) Pause() error {
 	c.paused = true
 	if c.running {
 		c.pauseRequested = true
-		if c.lookaheadCancel != nil {
-			cancels = append(cancels, c.lookaheadCancel)
-		}
+		cancels = append(cancels, c.takeAllLookaheadCancelsLocked()...)
 		if len(c.activeJobs) > 0 {
 			for _, st := range c.activeJobs {
 				if st.retryWait && st.cancel != nil {
@@ -57,6 +55,7 @@ func (c *Controller) Pause() error {
 			c.paused = wasPaused
 			c.pauseRequested = wasRequested && c.running
 			c.pauseRevision++
+			c.queueRevision++
 			c.notifyLocked()
 		}
 		c.mu.Unlock()
@@ -87,9 +86,7 @@ func (c *Controller) PauseNow() error {
 	}
 	c.mu.Lock()
 	var cancels []context.CancelFunc
-	if c.lookaheadCancel != nil {
-		cancels = append(cancels, c.lookaheadCancel)
-	}
+	cancels = append(cancels, c.takeAllLookaheadCancelsLocked()...)
 	if c.running && len(c.activeJobs) > 0 {
 		for id, st := range c.activeJobs {
 			if index := findJobIndexLocked(c.jobs, id); index >= 0 && c.jobs[index].State == model.JobUploading {
@@ -150,6 +147,7 @@ func (c *Controller) Resume() error {
 			c.paused = wasPaused
 			c.pauseRequested = wasRequested && c.running
 			c.pauseRevision++
+			c.queueRevision++
 			c.notifyLocked()
 		}
 		c.mu.Unlock()

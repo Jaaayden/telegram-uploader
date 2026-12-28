@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -25,7 +26,10 @@ type stagedTransfer struct {
 // must not trigger a pointless identical re-upload loop.
 func shouldRestageInvalidAlbumMedia(members []model.Job, now time.Time) bool {
 	for _, member := range members {
-		if member.Staged == nil || !member.Staged.PreserveVideo || member.Staged.StagedAt == nil {
+		if member.Staged == nil || member.Staged.StagedAt == nil {
+			return true
+		}
+		if member.EffectiveMediaKind() == model.MediaVideo && member.Staged.EffectiveKind() == model.StagedDocument && !member.Staged.PreserveVideo {
 			return true
 		}
 		if now.Sub(*member.Staged.StagedAt) >= stagedMediaLegacyRefreshAge {
@@ -146,29 +150,42 @@ func (c *Controller) stageBatchMember(
 	totalRetries := 0
 	maxTotalRetries := max(len(c.uploadRetryDelays)*10, 50)
 	var activeAttempt uint64
-
+	var cachedConverted *preparedJobInput
 	defer func() {
-		c.mu.Lock()
-		delete(c.activeJobs, job.ID)
-		delete(c.cancelledJobs, job.ID)
-		c.syncActiveSummaryLocked()
-		c.notifyLocked()
-		c.mu.Unlock()
+		cachedConverted.cleanup()
 	}()
 
-	finishRemovalIfPending := func() error {
-		c.mu.Lock()
-		_, pending := c.pendingRemoval[job.ID]
-		c.mu.Unlock()
-		if !pending {
-			return nil
+	finishRemovalLoop := func() {
+		for {
+			c.mu.Lock()
+			_, pending := c.pendingRemoval[job.ID]
+			if !pending {
+				delete(c.activeJobs, job.ID)
+				delete(c.cancelledJobs, job.ID)
+				c.syncActiveSummaryLocked()
+				c.notifyLocked()
+				c.mu.Unlock()
+				return
+			}
+			c.mu.Unlock()
+			if removeErr := c.removeAfterTerminalPersist(job.ID); removeErr != nil {
+				c.setPersistenceError(removeErr)
+				c.mu.Lock()
+				delete(c.activeJobs, job.ID)
+				delete(c.cancelledJobs, job.ID)
+				c.syncActiveSummaryLocked()
+				c.notifyLocked()
+				c.mu.Unlock()
+				return
+			}
 		}
-		return c.removeAfterTerminalPersist(job.ID)
 	}
+	defer finishRemovalLoop()
 
 	var (
-		staged model.StagedMedia
-		err    error
+		staged       model.StagedMedia
+		uploadedSize int64
+		err          error
 	)
 	for attempt := 0; ; attempt++ {
 		if err = memberCtx.Err(); err != nil {
@@ -182,13 +199,64 @@ func (c *Controller) stageBatchMember(
 			c.beforeUploadAttempt(job)
 		}
 
-		file, metadata, openErr := openVerifiedJob(job)
-		if openErr != nil {
-			err = openErr
+		// Quick pre-check before touching the filesystem or running conversion.
+		c.mu.RLock()
+		preIdx := findJobIndexLocked(c.jobs, job.ID)
+		var preState model.JobState
+		if preIdx >= 0 {
+			preState = c.jobs[preIdx].State
+		}
+		c.mu.RUnlock()
+		if preIdx < 0 {
+			err = errQueueJobNotRunnable
 			break
 		}
+		preValid := attempt == 0 && (preState == model.JobQueued || preState == model.JobInterrupted) ||
+			attempt > 0 && (preState == model.JobUploading || preState == model.JobQueued)
+		if !preValid {
+			if preState == model.JobCancelled {
+				err = errQueueJobCancelled
+			} else if attempt == 0 {
+				err = errQueueJobNotRunnable
+			} else {
+				err = fmt.Errorf("任务状态已变为 %s，停止上传", preState)
+			}
+			break
+		}
+
+		var input *preparedJobInput
+		if cachedConverted != nil && cachedConverted.tempPath != "" {
+			if info, statErr := os.Lstat(job.Path); statErr == nil && info.Mode().IsRegular() && info.Size() == job.Size && info.ModTime().Equal(job.ModTime) {
+				if tmpFile, openErr := os.Open(cachedConverted.tempPath); openErr == nil {
+					input = &preparedJobInput{
+						file:       tmpFile,
+						imageMeta:  cachedConverted.imageMeta,
+						uploadName: cachedConverted.uploadName,
+						uploadSize: cachedConverted.uploadSize,
+					}
+				}
+			}
+		}
+		if input == nil {
+			var openErr error
+			input, openErr = openVerifiedJob(memberCtx, job)
+			if openErr != nil {
+				err = openErr
+				break
+			}
+			if input.tempPath != "" {
+				cachedConverted.cleanup()
+				cachedConverted = &preparedJobInput{
+					imageMeta:  input.imageMeta,
+					uploadName: input.uploadName,
+					uploadSize: input.uploadSize,
+					tempPath:   input.tempPath,
+				}
+				input.tempPath = ""
+			}
+		}
 		if err = memberCtx.Err(); err != nil {
-			_ = file.Close()
+			input.cleanup()
 			break
 		}
 
@@ -196,19 +264,19 @@ func (c *Controller) stageBatchMember(
 		c.mu.Lock()
 		if err = memberCtx.Err(); err != nil {
 			c.mu.Unlock()
-			_ = file.Close()
+			input.cleanup()
 			break
 		}
 		if c.paused || c.pauseRequested {
 			c.mu.Unlock()
-			_ = file.Close()
+			input.cleanup()
 			err = errQueuePaused
 			break
 		}
 		currentIndex := findJobIndexLocked(c.jobs, job.ID)
 		if currentIndex < 0 {
 			c.mu.Unlock()
-			_ = file.Close()
+			input.cleanup()
 			err = errQueueJobNotRunnable
 			break
 		}
@@ -218,7 +286,7 @@ func (c *Controller) stageBatchMember(
 		if !validState {
 			currentState := current.State
 			c.mu.Unlock()
-			_ = file.Close()
+			input.cleanup()
 			if currentState == model.JobCancelled {
 				err = errQueueJobCancelled
 			} else if attempt == 0 {
@@ -228,7 +296,7 @@ func (c *Controller) stageBatchMember(
 			}
 			break
 		}
-		current.Metadata = metadata
+		current.Metadata = input.metadata
 		current.State = model.JobUploading
 		current.Uploaded = 0
 		current.BytesPerSecond = 0
@@ -251,7 +319,7 @@ func (c *Controller) stageBatchMember(
 
 		_ = diagnostics.Logf("upload_attempt_start id=%s attempt=%d retry=%d stage=true batch=true", job.ID, attemptID, stalledRetries)
 		if persistErr := c.persist(); persistErr != nil {
-			_ = file.Close()
+			input.cleanup()
 			err = fmt.Errorf("%w：保存上传状态失败：%v", errQueuePersistenceLost, persistErr)
 			break
 		}
@@ -262,17 +330,17 @@ func (c *Controller) stageBatchMember(
 		_, cancelled := c.cancelledJobs[job.ID]
 		c.mu.Unlock()
 		if ctxErr != nil {
-			_ = file.Close()
+			input.cleanup()
 			err = ctxErr
 			break
 		}
 		if cancelled {
-			_ = file.Close()
+			input.cleanup()
 			err = context.Canceled
 			break
 		}
 		if paused {
-			_ = file.Close()
+			input.cleanup()
 			err = errQueuePaused
 			break
 		}
@@ -285,19 +353,23 @@ func (c *Controller) stageBatchMember(
 			err = errors.New("当前传输层不支持合并上传")
 		} else {
 			request := tgtransport.UploadRequest{
-				Channel:  channel,
-				Path:     job.Path,
-				File:     file,
-				Name:     job.Name,
-				RandomID: job.RandomID,
-				Metadata: metadata,
+				Channel:       channel,
+				Path:          job.Path,
+				File:          input.file,
+				Name:          input.uploadName,
+				RandomID:      job.RandomID,
+				Metadata:      input.metadata,
+				MediaKind:     job.EffectiveMediaKind(),
+				ImageSendMode: job.EffectiveImageSendMode(),
+				ImageMetadata: input.imageMeta,
 			}
 			onProgress := func(progress model.Progress) {
-				c.applyProgressForAttempt(job.ID, attemptID, progress)
+				c.applyProgressForAttempt(job.ID, attemptID, scaleProgressToJob(progress, input.uploadSize, job.Size))
 			}
 			staged, err = albumGateway.StageVideo(memberCtx, request, onProgress)
+			uploadedSize = input.uploadSize
 		}
-		_ = file.Close()
+		input.cleanup()
 		if err == nil {
 			break
 		}
@@ -366,7 +438,11 @@ func (c *Controller) stageBatchMember(
 		paused = c.paused || c.pauseRequested
 		c.mu.Unlock()
 		if waitErr != nil {
-			err = waitErr
+			if paused && errors.Is(waitErr, context.Canceled) {
+				err = errQueuePaused
+			} else {
+				err = waitErr
+			}
 			break
 		}
 		if paused {
@@ -377,12 +453,15 @@ func (c *Controller) stageBatchMember(
 
 	jobElapsed := time.Since(jobBegan)
 	if err == nil {
+		if uploadedSize <= 0 {
+			uploadedSize = job.Size
+		}
 		stagedMetricsMu.Lock()
-		stagedMetrics[job.ID] = stagedTransfer{bytes: job.Size, elapsed: jobElapsed}
+		stagedMetrics[job.ID] = stagedTransfer{bytes: uploadedSize, elapsed: jobElapsed}
 		stagedMetricsMu.Unlock()
 		_ = diagnostics.Logf(
 			"job_staged id=%s name=%q size=%d sent_bytes=%d elapsed=%s batch=true",
-			job.ID, job.Name, job.Size, job.Size, formatElapsed(jobElapsed),
+			job.ID, job.Name, job.Size, uploadedSize, formatElapsed(jobElapsed),
 		)
 		c.mu.Lock()
 		if current := findJobIndexLocked(c.jobs, job.ID); current >= 0 {
@@ -400,10 +479,6 @@ func (c *Controller) stageBatchMember(
 		if persistErr := c.persist(); persistErr != nil {
 			c.clearPendingRemoval(job.ID)
 			c.setPersistenceError(persistErr)
-			return true
-		}
-		if removeErr := finishRemovalIfPending(); removeErr != nil {
-			c.setPersistenceError(removeErr)
 			return true
 		}
 		return false
@@ -457,10 +532,6 @@ func (c *Controller) stageBatchMember(
 			c.setPersistenceError(persistErr)
 			return true
 		}
-		if removeErr := finishRemovalIfPending(); removeErr != nil {
-			c.setPersistenceError(removeErr)
-			return true
-		}
 		if cancelAll || interruptedByPauseNow || batchCtx.Err() != nil {
 			return true
 		}
@@ -478,10 +549,6 @@ func (c *Controller) stageBatchMember(
 	})
 	if persistErr := c.failJob(job.ID, err); persistErr != nil {
 		c.clearPendingRemoval(job.ID)
-		return true
-	}
-	if removeErr := finishRemovalIfPending(); removeErr != nil {
-		c.setPersistenceError(removeErr)
 		return true
 	}
 	return false
@@ -658,7 +725,7 @@ func (c *Controller) runSendAlbum(
 				Kind:      "album",
 				Name:      members[0].Name,
 				ElapsedMs: sendElapsed.Milliseconds(),
-				Summary:   fmt.Sprintf("合并发送成功：共 %d 个视频（提交耗时 %s）", len(batchIDs), formatElapsed(sendElapsed)),
+				Summary:   fmt.Sprintf("合并发送成功：共 %d 个文件（提交耗时 %s）", len(batchIDs), formatElapsed(sendElapsed)),
 			})
 
 			c.mu.Lock()
@@ -756,7 +823,7 @@ func (c *Controller) runSendAlbum(
 				Kind:      "warn",
 				Name:      members[0].Name,
 				ElapsedMs: sendElapsed.Milliseconds(),
-				Summary:   fmt.Sprintf("合并消息（%d 个视频）提交结果不确定，请先检查频道", len(batchIDs)),
+				Summary:   fmt.Sprintf("合并消息（%d 个文件）提交结果不确定，请先检查频道", len(batchIDs)),
 			})
 			return false
 		}
@@ -769,18 +836,19 @@ func (c *Controller) runSendAlbum(
 			if staleKind == tgtransport.StaleAlbumMediaInvalid {
 				reason = "legacy_media_invalid"
 			}
-			expiredIDs := batchIDs
+			var expiredIDs []string
 			if staleIdx >= 0 && staleIdx < len(batchIDs) {
-				expiredIDs = []string{batchIDs[staleIdx]}
-			}
-			alreadyRestaged := false
-			for _, id := range expiredIDs {
-				if restaged[id] {
-					alreadyRestaged = true
-					break
+				if !restaged[batchIDs[staleIdx]] {
+					expiredIDs = []string{batchIDs[staleIdx]}
+				}
+			} else {
+				for _, id := range batchIDs {
+					if !restaged[id] {
+						expiredIDs = append(expiredIDs, id)
+					}
 				}
 			}
-			if !alreadyRestaged && ctx.Err() == nil && !c.cancelAllRequestedLocked() {
+			if len(expiredIDs) > 0 && ctx.Err() == nil && !c.cancelAllRequestedLocked() {
 				for _, id := range expiredIDs {
 					restaged[id] = true
 					delete(stagedMetrics, id)
@@ -914,6 +982,12 @@ func (c *Controller) revertBatchBeforeSubmit(batchIDs []string, cancelAll, pause
 		}
 		c.jobs[idx].Note = ""
 		c.jobs[idx].BytesPerSecond = 0
+		if c.jobs[idx].State == model.JobCancelled {
+			continue
+		}
+		if c.jobs[idx].State == model.JobCancelled {
+			continue
+		}
 		switch {
 		case cancelAll:
 			c.jobs[idx].State = model.JobCancelled
@@ -936,9 +1010,9 @@ func (c *Controller) revertBatchBeforeSubmit(batchIDs []string, cancelAll, pause
 	c.notifyLocked()
 	c.mu.Unlock()
 	if cancelAll || ctxCancelled {
-		summary := fmt.Sprintf("合并消息（%d 个视频）已暂停/中断", len(batchIDs))
+		summary := fmt.Sprintf("合并消息（%d 个文件）已暂停/中断", len(batchIDs))
 		if cancelAll {
-			summary = fmt.Sprintf("合并消息（%d 个视频）已取消", len(batchIDs))
+			summary = fmt.Sprintf("合并消息（%d 个文件）已取消", len(batchIDs))
 		}
 		c.emitLog(model.LogEntry{
 			TimeMs:  time.Now().UnixMilli(),
@@ -1061,14 +1135,14 @@ func (c *Controller) failAlbumBatchAndContinue(batchIDs []string, err error) boo
 			TimeMs:  time.Now().UnixMilli(),
 			Kind:    "warn",
 			Name:    firstName,
-			Summary: fmt.Sprintf("合并消息（%d 个视频）已取消", len(batchIDs)),
+			Summary: fmt.Sprintf("合并消息（%d 个文件）已取消", len(batchIDs)),
 		})
 	} else {
 		c.emitLog(model.LogEntry{
 			TimeMs:  time.Now().UnixMilli(),
 			Kind:    "error",
 			Name:    firstName,
-			Summary: fmt.Sprintf("合并发送失败（%d 个视频）：%v", len(batchIDs), err),
+			Summary: fmt.Sprintf("合并发送失败（%d 个文件）：%v", len(batchIDs), err),
 		})
 	}
 	if persistErr := c.persist(); persistErr != nil {
@@ -1178,6 +1252,12 @@ func (c *Controller) removeBatchAfterTerminalPersist(ids []string) error {
 		channel := c.channel
 		paused := c.paused
 		folder := c.folder
+		protected := c.activeIDSetLocked()
+		for pid := range c.pendingRemoval {
+			if _, removing := toRemove[pid]; !removing {
+				protected[pid] = struct{}{}
+			}
+		}
 		c.mu.RUnlock()
 
 		remaining, removed := filteredJobs(current, func(job model.Job) bool {
@@ -1188,6 +1268,7 @@ func (c *Controller) removeBatchAfterTerminalPersist(ids []string) error {
 			c.clearPendingRemovalsForIDs(ids)
 			return nil
 		}
+		cleanupSingleMemberEditableGroups(remaining, protected)
 		if err := c.persistCandidate(remaining, channel, paused, revision); err != nil {
 			if errors.Is(err, errQueueChanged) {
 				continue
@@ -1200,6 +1281,7 @@ func (c *Controller) removeBatchAfterTerminalPersist(ids []string) error {
 			c.mu.Unlock()
 			continue
 		}
+		c.preserveActiveProgressLocked(remaining)
 		c.jobs = cloneJobsForPersistence(remaining)
 		for id := range toRemove {
 			delete(c.pendingRemoval, id)

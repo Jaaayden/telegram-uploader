@@ -9,7 +9,7 @@ $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
-$Output = if ($env:OUTPUT) { $env:OUTPUT } else { "build/TelegramVideoUploader.exe" }
+$Output = if ($env:OUTPUT) { $env:OUTPUT } else { "build/TelegramUploader.exe" }
 $Version = (Get-Content (Join-Path $RootDir "VERSION") -Raw).Trim()
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "VERSION must be MAJOR.MINOR.PATCH, got '$Version'" }
 $BuildVersion = if ($env:BUILD_VERSION) { $env:BUILD_VERSION } else { $Version }
@@ -21,8 +21,9 @@ if ($env:SKIP_TESTS -ne "1") {
     go test ./...
     if ($LASTEXITCODE -ne 0) { throw "tests failed" }
 }
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Output) | Out-Null
-go build -trimpath -ldflags "-s -w -H=windowsgui -X $Package.Version=$BuildVersion -X $Package.Commit=$Commit" -o $Output ./cmd/tg-video-uploader
+$OutDir = Split-Path -Parent $Output
+if ($OutDir) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
+go build -trimpath -ldflags "-s -w -H=windowsgui -X $Package.Version=$BuildVersion -X $Package.Commit=$Commit" -o $Output ./cmd/telegram-uploader
 if ($LASTEXITCODE -ne 0) { throw "build failed" }
 
 Write-Host "Built $Output"

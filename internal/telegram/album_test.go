@@ -43,6 +43,47 @@ func TestStagedFromMedia(t *testing.T) {
 	if _, err := stagedFromMedia(&tg.MessageMediaEmpty{}); err == nil {
 		t.Fatal("expected error for non-document media")
 	}
+
+	photoRef := []byte{5, 6, 7}
+	gotPhoto, err := stagedFromMedia(&tg.MessageMediaPhoto{
+		Photo: &tg.Photo{ID: 5001, AccessHash: 6002, FileReference: photoRef},
+	})
+	if err != nil {
+		t.Fatalf("stagedFromMedia(photo) error = %v", err)
+	}
+	if gotPhoto.EffectiveKind() != model.StagedPhoto || gotPhoto.PhotoID != 5001 || gotPhoto.AccessHash != 6002 || !bytes.Equal(gotPhoto.FileReference, photoRef) {
+		t.Fatalf("unexpected staged photo: %+v", gotPhoto)
+	}
+	if gotPhoto.StagedAt == nil || gotPhoto.StagedAt.IsZero() {
+		t.Fatalf("staged photo missing StagedAt: %+v", gotPhoto)
+	}
+	photoRef[0] = 42
+	if gotPhoto.FileReference[0] != 5 {
+		t.Fatal("photo FileReference aliased source slice")
+	}
+	if _, err := stagedFromMedia(&tg.MessageMediaPhoto{Photo: &tg.PhotoEmpty{ID: 1}}); err == nil {
+		t.Fatal("expected error for PhotoEmpty")
+	}
+}
+
+func TestInputMediaPhotoAndDocument(t *testing.T) {
+	photo := inputMedia(model.StagedMedia{Kind: model.StagedPhoto, PhotoID: 11, AccessHash: 22, FileReference: []byte{1}})
+	p, ok := photo.(*tg.InputMediaPhoto)
+	if !ok {
+		t.Fatalf("expected *tg.InputMediaPhoto, got %T", photo)
+	}
+	if id, ok := p.ID.(*tg.InputPhoto); !ok || id.ID != 11 || id.AccessHash != 22 {
+		t.Fatalf("unexpected InputPhoto: %+v", p.ID)
+	}
+
+	doc := inputMedia(model.StagedMedia{DocumentID: 33, AccessHash: 44, FileReference: []byte{2}})
+	d, ok := doc.(*tg.InputMediaDocument)
+	if !ok {
+		t.Fatalf("expected *tg.InputMediaDocument for legacy empty Kind, got %T", doc)
+	}
+	if id, ok := d.ID.(*tg.InputDocument); !ok || id.ID != 33 || id.AccessHash != 44 {
+		t.Fatalf("unexpected InputDocument: %+v", d.ID)
+	}
 }
 
 func TestAlbumMessageIDs(t *testing.T) {
@@ -88,6 +129,7 @@ func TestStaleAlbumMediaIndex(t *testing.T) {
 		{name: "unindexed empty", err: wrap(400, "FILE_REFERENCE_EMPTY"), wantIdx: -1, wantStale: true},
 		{name: "media empty", err: wrap(400, "MEDIA_EMPTY"), wantIdx: -1, wantStale: true},
 		{name: "document invalid", err: wrap(400, "DOCUMENT_INVALID"), wantIdx: -1, wantStale: true},
+		{name: "photo invalid", err: wrap(400, "PHOTO_INVALID"), wantIdx: -1, wantStale: true},
 		{name: "caption too long", err: wrap(400, "MEDIA_CAPTION_TOO_LONG"), wantIdx: -1, wantStale: false},
 		{name: "403 forbidden", err: wrap(403, "CHAT_WRITE_FORBIDDEN"), wantIdx: -1, wantStale: false},
 		{name: "non-rejected rpc err", err: tgerr.New(400, "FILE_REFERENCE_0_EXPIRED"), wantIdx: -1, wantStale: false},
@@ -131,5 +173,8 @@ func TestSendAlbumValidation(t *testing.T) {
 	}
 	if _, err := client.SendAlbum(context.Background(), channel, []AlbumItem{{RandomID: 0}}); err == nil {
 		t.Fatal("expected error for zero RandomID")
+	}
+	if _, err := client.SendAlbum(context.Background(), channel, []AlbumItem{{RandomID: 42}, {RandomID: 42}}); err == nil {
+		t.Fatal("expected error for duplicate RandomID")
 	}
 }

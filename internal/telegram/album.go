@@ -48,12 +48,17 @@ func (c *Client) SendAlbum(ctx context.Context, channel model.Channel, items []A
 		ctx = context.Background()
 	}
 	if len(items) == 0 || len(items) > model.MaxAlbumSize {
-		return nil, fmt.Errorf("合并发送需要 1 到 %d 个视频，实际 %d 个", model.MaxAlbumSize, len(items))
+		return nil, fmt.Errorf("合并发送需要 1 到 %d 个条目，实际 %d 个", model.MaxAlbumSize, len(items))
 	}
+	seenRandom := make(map[int64]struct{}, len(items))
 	for _, item := range items {
 		if item.RandomID == 0 {
 			return nil, errors.New("random_id 不能为空")
 		}
+		if _, dup := seenRandom[item.RandomID]; dup {
+			return nil, errors.New("合并发送条目中存在重复的 random_id")
+		}
+		seenRandom[item.RandomID] = struct{}{}
 	}
 	requestCtx, release, err := c.beginRequest(ctx)
 	if err != nil {
@@ -78,7 +83,7 @@ func (c *Client) SendAlbum(ctx context.Context, channel model.Channel, items []A
 	if len(items) == 1 {
 		updates, err = api.MessagesSendMedia(requestCtx, &tg.MessagesSendMediaRequest{
 			Peer:     peer,
-			Media:    inputDocument(items[0].Media),
+			Media:    inputMedia(items[0].Media),
 			Message:  items[0].Caption,
 			RandomID: items[0].RandomID,
 		})
@@ -86,7 +91,7 @@ func (c *Client) SendAlbum(ctx context.Context, channel model.Channel, items []A
 		multi := make([]tg.InputSingleMedia, len(items))
 		for index, item := range items {
 			multi[index] = tg.InputSingleMedia{
-				Media:    inputDocument(item.Media),
+				Media:    inputMedia(item.Media),
 				RandomID: item.RandomID,
 				Message:  item.Caption,
 			}
@@ -108,7 +113,14 @@ func (c *Client) SendAlbum(ctx context.Context, channel model.Channel, items []A
 	return albumMessageIDs(updates, items), nil
 }
 
-func inputDocument(media model.StagedMedia) *tg.InputMediaDocument {
+func inputMedia(media model.StagedMedia) tg.InputMediaClass {
+	if media.EffectiveKind() == model.StagedPhoto {
+		return &tg.InputMediaPhoto{ID: &tg.InputPhoto{
+			ID:            media.PhotoID,
+			AccessHash:    media.AccessHash,
+			FileReference: media.FileReference,
+		}}
+	}
 	return &tg.InputMediaDocument{ID: &tg.InputDocument{
 		ID:            media.DocumentID,
 		AccessHash:    media.AccessHash,
@@ -142,7 +154,7 @@ func ClassifyStaleAlbumError(err error) (int, StaleAlbumMediaKind) {
 		switch candidate {
 		case "FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID", "FILE_REFERENCE_EMPTY":
 			return -1, StaleAlbumFileReference
-		case "MEDIA_EMPTY", "DOCUMENT_INVALID":
+		case "MEDIA_EMPTY", "DOCUMENT_INVALID", "PHOTO_INVALID":
 			return -1, StaleAlbumMediaInvalid
 		}
 		if rest, ok := strings.CutPrefix(candidate, "FILE_REFERENCE_"); ok {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,7 +37,7 @@ func (c *Controller) Start(parent context.Context) error {
 	}
 	if !hasRunnableJob(c.jobs) {
 		c.mu.Unlock()
-		return errors.New("队列中没有待上传视频")
+		return errors.New("队列中没有待上传文件")
 	}
 	wasPaused := c.paused || c.pauseRequested
 	if wasPaused {
@@ -95,33 +96,156 @@ func hasRunnableJob(jobs []model.Job) bool {
 	return false
 }
 
-func openVerifiedJob(job model.Job) (*os.File, model.VideoMetadata, error) {
+type preparedJobInput struct {
+	file       *os.File
+	metadata   model.VideoMetadata
+	imageMeta  model.ImageMetadata
+	uploadName string
+	uploadSize int64
+	tempPath   string
+}
+
+func (p *preparedJobInput) cleanup() {
+	if p == nil {
+		return
+	}
+	if p.file != nil {
+		_ = p.file.Close()
+		p.file = nil
+	}
+	if p.tempPath != "" {
+		_ = os.Remove(p.tempPath)
+		p.tempPath = ""
+	}
+}
+
+func isSmallUpload(job model.Job) bool {
+	if job.EffectiveMediaKind() == model.MediaImage && job.EffectiveImageSendMode() == model.ImageSendPhoto {
+		return true
+	}
+	return job.Size <= tgtransport.BigFileThreshold
+}
+
+func scaleProgressToJob(progress model.Progress, uploadSize, jobSize int64) model.Progress {
+	if uploadSize > 0 && jobSize > 0 && uploadSize != jobSize {
+		scaled := min(jobSize, progress.BytesDone*jobSize/uploadSize)
+		if progress.BytesTotal > 0 && progress.BytesDone >= progress.BytesTotal {
+			scaled = jobSize
+		}
+		progress.BytesDone = scaled
+		progress.BytesTotal = jobSize
+	}
+	return progress
+}
+
+func openVerifiedJob(ctx context.Context, job model.Job) (*preparedJobInput, error) {
 	pathInfo, err := os.Lstat(job.Path)
 	if err != nil {
-		return nil, model.VideoMetadata{}, fmt.Errorf("上传前检查失败：%w", err)
+		return nil, fmt.Errorf("上传前检查失败：%w", err)
 	}
 	if !pathInfo.Mode().IsRegular() || pathInfo.Size() != job.Size || !pathInfo.ModTime().Equal(job.ModTime) {
-		return nil, model.VideoMetadata{}, errors.New("上传前检查失败：文件已被替换或修改")
+		return nil, errors.New("上传前检查失败：文件已被替换或修改")
 	}
 	file, err := os.Open(job.Path)
 	if err != nil {
-		return nil, model.VideoMetadata{}, fmt.Errorf("打开视频文件失败：%w", err)
+		return nil, fmt.Errorf("打开文件失败：%w", err)
 	}
 	fileInfo, err := file.Stat()
 	if err != nil {
 		_ = file.Close()
-		return nil, model.VideoMetadata{}, fmt.Errorf("读取视频文件状态失败：%w", err)
+		return nil, fmt.Errorf("读取文件状态失败：%w", err)
 	}
 	if !fileInfo.Mode().IsRegular() || !os.SameFile(pathInfo, fileInfo) || fileInfo.Size() != job.Size || !fileInfo.ModTime().Equal(job.ModTime) {
 		_ = file.Close()
-		return nil, model.VideoMetadata{}, errors.New("上传前检查失败：文件在扫描后发生了变化")
+		return nil, errors.New("上传前检查失败：文件在扫描后发生了变化")
 	}
+
+	if job.EffectiveMediaKind() == model.MediaImage {
+		if job.EffectiveImageSendMode() == model.ImageSendDocument {
+			if fileInfo.Size() <= 0 {
+				_ = file.Close()
+				return nil, errors.New("上传前检查失败：文件为空")
+			}
+			// Original document uploads do not depend on local image decoding:
+			// best-effort inspect metadata for ImageSize attributes, falling
+			// back to extension MIME for huge/unsupported/HEIC files.
+			imgMeta, inspectErr := media.InspectImageFile(file, job.Path)
+			if inspectErr != nil {
+				if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil {
+					_ = file.Close()
+					return nil, fmt.Errorf("重置文件读取位置失败：%w", seekErr)
+				}
+				imgMeta = model.ImageMetadata{MIME: media.ImageMIME(filepath.Ext(job.Path))}
+			}
+			return &preparedJobInput{
+				file:       file,
+				imageMeta:  imgMeta,
+				uploadName: job.Name,
+				uploadSize: job.Size,
+			}, nil
+		}
+		imgMeta, err := media.InspectImageFile(file, job.Path)
+		if err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+		if !imgMeta.NeedsConvert {
+			uploadName := job.Name
+			if imgMeta.Format == "jpeg" {
+				extLower := strings.ToLower(strings.TrimPrefix(filepath.Ext(job.Name), "."))
+				if extLower != "jpg" && extLower != "jpeg" {
+					uploadName = media.ConvertedPhotoName(job.Name)
+				}
+			}
+			return &preparedJobInput{
+				file:       file,
+				imageMeta:  imgMeta,
+				uploadName: uploadName,
+				uploadSize: job.Size,
+			}, nil
+		}
+		_ = file.Close()
+		if imgMeta.ConvertUnsupported {
+			if imgMeta.PhotoIssue != "" {
+				return nil, errors.New(imgMeta.PhotoIssue)
+			}
+			return nil, errors.New("该图片无法转换为 Telegram 相册图，请改以原图文件发送")
+		}
+		tmpPath, outSize, outW, outH, convErr := media.ConvertForTelegramPhoto(ctx, job.Path, imgMeta)
+		if convErr != nil {
+			return nil, convErr
+		}
+		tmpFile, openErr := os.Open(tmpPath)
+		if openErr != nil {
+			_ = os.Remove(tmpPath)
+			return nil, fmt.Errorf("打开转换后的临时图片失败：%w", openErr)
+		}
+		imgMeta.Width = outW
+		imgMeta.Height = outH
+		imgMeta.Format = "jpeg"
+		imgMeta.MIME = "image/jpeg"
+		imgMeta.Orientation = 1
+		imgMeta.NeedsConvert = false
+		return &preparedJobInput{
+			file:       tmpFile,
+			imageMeta:  imgMeta,
+			uploadName: media.ConvertedPhotoName(job.Name),
+			uploadSize: outSize,
+			tempPath:   tmpPath,
+		}, nil
+	}
+
 	metadata, err := media.ParseMP4MetadataFile(file)
 	if err != nil {
 		_ = file.Close()
-		return nil, model.VideoMetadata{}, err
+		return nil, err
 	}
-	return file, metadata, nil
+	return &preparedJobInput{
+		file:       file,
+		metadata:   metadata,
+		uploadName: job.Name,
+		uploadSize: job.Size,
+	}, nil
 }
 
 func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
@@ -152,7 +276,8 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 		c.retryWaitActive = false
 		clear(c.activeJobs)
 		clear(c.cancelledJobs)
-		c.lookaheadCancel = nil
+		clear(c.pendingRemoval)
+		clear(c.lookaheads)
 		c.allCancel = nil
 		c.cancelJobID = ""
 		c.cancelAllRequested = false
@@ -181,7 +306,7 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 				ElapsedMs: stats.elapsed.Milliseconds(),
 				AvgSpeed:  avgQueueSpeed,
 				Summary: fmt.Sprintf(
-					"本轮上传结束：共 %d 个视频（%s），上传耗时 %s，平均速度 %s",
+					"本轮上传结束：共 %d 个文件（%s），上传耗时 %s，平均速度 %s",
 					stats.jobs,
 					formatBytesCompact(stats.bytes),
 					formatElapsed(stats.elapsed),
@@ -256,7 +381,7 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 						}
 						nextLookahead = c.startLookahead(ctx, nextJob, nextCh, preGateway)
 					}
-					if job.Size <= tgtransport.BigFileThreshold && nextJob.Size <= tgtransport.BigFileThreshold {
+					if isSmallUpload(job) && isSmallUpload(nextJob) {
 						maybeStartNext()
 					}
 				}
@@ -278,26 +403,27 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 		var (
 			messageID          int
 			staged             model.StagedMedia
+			actualUploadSize   int64
 			err                error
 			overrideJobElapsed time.Duration
 		)
 		if stage {
-			staged, err = c.stageJobWithRetry(jobCtx, job, channel, jobCancel)
+			staged, actualUploadSize, err = c.stageJobWithRetry(jobCtx, job, channel, jobCancel)
 		} else {
 			usedLookahead := false
 			if lookahead != nil {
 				currentLookahead := lookahead
 				lookahead = nil
 				if preGateway, canPreupload := c.currentGateway().(tgtransport.PreuploadGateway); canPreupload {
-					messageID, overrideJobElapsed, usedLookahead, err = c.commitLookaheadJob(
+					messageID, actualUploadSize, overrideJobElapsed, usedLookahead, err = c.commitLookaheadJob(
 						jobCtx, job, channel, jobCancel, currentLookahead, preGateway, maybeStartNext,
 					)
 				} else {
 					currentLookahead.abort()
 				}
 			}
-			if !usedLookahead {
-				messageID, err = c.uploadJobWithRetryHook(jobCtx, job, channel, jobCancel, maybeStartNext)
+			if !usedLookahead && err == nil {
+				messageID, actualUploadSize, err = c.uploadJobWithRetryHook(jobCtx, job, channel, jobCancel, maybeStartNext)
 			}
 		}
 		jobElapsed := time.Since(jobBegan)
@@ -345,7 +471,10 @@ func (c *Controller) runQueue(ctx context.Context, cancel context.CancelFunc) {
 			startedNext.abort()
 		}
 
-		sentBytes := max(job.Size-resumedBytes, 0)
+		if actualUploadSize <= 0 {
+			actualUploadSize = job.Size
+		}
+		sentBytes := max(actualUploadSize-resumedBytes, 0)
 		if stage {
 			stagedMetricsMu.Lock()
 			stagedMetrics[job.ID] = stagedTransfer{bytes: sentBytes, elapsed: jobElapsed}
@@ -662,12 +791,17 @@ func (c *Controller) removeAfterTerminalPersist(id string) error {
 		paused := c.paused
 		folder := c.folder
 		index := findJobIndexLocked(current, id)
+		protected := c.activeIDSetLocked()
+		for pid := range c.pendingRemoval {
+			protected[pid] = struct{}{}
+		}
 		c.mu.RUnlock()
 		if index < 0 {
 			c.clearPendingRemoval(id)
 			return nil
 		}
 		remaining, _ := filteredJobs(current, func(job model.Job) bool { return job.ID == id })
+		cleanupSingleMemberEditableGroups(remaining, protected)
 		if err := c.persistCandidate(remaining, channel, paused, revision); err != nil {
 			if errors.Is(err, errQueueChanged) {
 				continue
@@ -680,6 +814,7 @@ func (c *Controller) removeAfterTerminalPersist(id string) error {
 			c.mu.Unlock()
 			continue
 		}
+		c.preserveActiveProgressLocked(remaining)
 		c.jobs = cloneJobsForPersistence(remaining)
 		delete(c.pendingRemoval, id)
 		if len(c.jobs) == 0 {
@@ -776,10 +911,13 @@ func (c *Controller) nextWork(supportsAlbum bool) queueWork {
 		}
 	}
 	if cg, ok := gateway.(tgtransport.ConcurrentStageGateway); ok {
-		if maxConc := cg.MaxConcurrentSmallStages(); maxConc > 1 && members[firstUnstaged].Size <= tgtransport.BigFileThreshold {
+		if maxConc := cg.MaxConcurrentSmallStages(); maxConc > 1 && isSmallUpload(members[firstUnstaged]) {
 			var batch []model.Job
 			for _, member := range members[firstUnstaged:] {
-				if member.Staged != nil || member.Size > tgtransport.BigFileThreshold {
+				if member.Staged != nil {
+					continue
+				}
+				if !isSmallUpload(member) {
 					break
 				}
 				batch = append(batch, member)
@@ -804,11 +942,7 @@ func (c *Controller) nextWork(supportsAlbum bool) queueWork {
 }
 
 func captionFromFilename(name string) string {
-	extension := filepath.Ext(name)
-	if strings.EqualFold(extension, ".mp4") {
-		return strings.TrimSuffix(name, extension)
-	}
-	return name
+	return media.StripMediaExtension(name)
 }
 
 func (c *Controller) applyProgress(jobID string, progress model.Progress) {

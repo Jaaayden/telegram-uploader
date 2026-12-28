@@ -32,6 +32,9 @@ func PreventSleep() (SleepGuard, error) {
 		setExecutionState := kernel32.NewProc("SetThreadExecutionState")
 		result, _, callErr := setExecutionState.Call(esContinuous | esSystemRequired)
 		if result == 0 {
+			if callErr == nil || errors.Is(callErr, syscall.Errno(0)) {
+				callErr = errors.New("SetThreadExecutionState failed")
+			}
 			ready <- callErr
 			g.finish(callErr)
 			return

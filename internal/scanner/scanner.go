@@ -1,4 +1,4 @@
-// Package scanner finds uploadable videos in a directory.
+// Package scanner finds uploadable videos and images in a directory.
 package scanner
 
 import (
@@ -14,19 +14,14 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/Jaaayden/telegram-uploader/internal/media"
 	"github.com/Jaaayden/telegram-uploader/internal/model"
 )
 
 // lstat is replaced in tests to simulate files that vanish during a scan.
 var lstat = os.Lstat
 
-// Scan returns one job for every regular, top-level MP4 file in dir.
-//
-// Directory entries are not followed recursively. Symlinks and non-regular
-// files are ignored. A positive maxBytes marks files larger than that value
-// as model.JobOversize; a non-positive value means that no size limit is
-// applied.
-func Scan(dir string, maxBytes int64) ([]model.Job, error) {
+func scanDirEntries(dir string) ([]fileEntry, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("scan %q: %w", dir, err)
@@ -35,6 +30,14 @@ func Scan(dir string, maxBytes int64) ([]model.Job, error) {
 	files := make([]fileEntry, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
+		// Skip macOS AppleDouble resource-fork metadata files created on ExFAT/SMB/SD volumes.
+		if strings.HasPrefix(name, "._") {
+			continue
+		}
+		kind, ok := media.DetectMediaKind(name)
+		if !ok {
+			continue
+		}
 		path := filepath.Join(dir, name)
 
 		// Lstat is intentional: Stat would follow a symlink and could make a
@@ -51,16 +54,29 @@ func Scan(dir string, maxBytes int64) ([]model.Job, error) {
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			continue
 		}
-		if !isMP4(name) {
-			continue
-		}
 
 		files = append(files, fileEntry{
-			name:    name,
-			path:    path,
-			size:    info.Size(),
-			modTime: info.ModTime(),
+			name:      name,
+			path:      path,
+			size:      info.Size(),
+			modTime:   info.ModTime(),
+			mediaKind: kind,
+			info:      info,
 		})
+	}
+	return files, nil
+}
+
+// Scan returns one job for every regular, top-level supported media file in dir.
+//
+// Directory entries are not followed recursively. Symlinks and non-regular
+// files are ignored. A positive maxBytes marks files larger than that value
+// as model.JobOversize; a non-positive value means that no size limit is
+// applied.
+func Scan(dir string, maxBytes int64) ([]model.Job, error) {
+	files, err := scanDirEntries(dir)
+	if err != nil {
+		return nil, err
 	}
 
 	sort.Slice(files, func(i, j int) bool {
@@ -78,15 +94,21 @@ func Scan(dir string, maxBytes int64) ([]model.Job, error) {
 		if maxBytes > 0 && file.size > maxBytes {
 			state = model.JobOversize
 		}
+		var imageSendMode model.ImageSendMode
+		if file.mediaKind == model.MediaImage {
+			imageSendMode = model.ImageSendPhoto
+		}
 		jobs[position] = model.Job{
-			ID:       id,
-			Position: position,
-			Path:     file.path,
-			Name:     file.name,
-			Size:     file.size,
-			ModTime:  file.modTime,
-			State:    state,
-			RandomID: randomID,
+			ID:            id,
+			Position:      position,
+			Path:          file.path,
+			Name:          file.name,
+			Size:          file.size,
+			ModTime:       file.modTime,
+			State:         state,
+			RandomID:      randomID,
+			MediaKind:     file.mediaKind,
+			ImageSendMode: imageSendMode,
 		}
 	}
 
@@ -99,14 +121,12 @@ func ScanDirectory(dir string, maxBytes int64) ([]model.Job, error) {
 }
 
 type fileEntry struct {
-	name    string
-	path    string
-	size    int64
-	modTime time.Time
-}
-
-func isMP4(name string) bool {
-	return strings.EqualFold(filepath.Ext(name), ".mp4")
+	name      string
+	path      string
+	size      int64
+	modTime   time.Time
+	mediaKind model.MediaKind
+	info      os.FileInfo
 }
 
 // newIDs uses crypto/rand for both identifiers. RandomID is kept positive so

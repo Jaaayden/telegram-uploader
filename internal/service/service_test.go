@@ -497,11 +497,11 @@ func TestAddFolderMarksDuplicatesAndSkipsThemByDefault(t *testing.T) {
 		}
 	}
 	// Index 0 is a duplicate and 99 is out of range; only index 4 is added.
-	message, err := h.service.AddCandidates(scan.Token, []int{0, 4, 4, 99}, false, false)
-	if err != nil || message != "已添加 1 个视频" {
+	message, err := h.service.AddCandidates(scan.Token, []int{0, 4, 4, 99}, false, false, 10, "photo", "convert")
+	if err != nil || message != "已添加 1 个文件" {
 		t.Fatalf("AddCandidates = %q, %v", message, err)
 	}
-	if _, err := h.service.AddCandidates(scan.Token, []int{3}, false, false); err == nil {
+	if _, err := h.service.AddCandidates(scan.Token, []int{3}, false, false, 10, "photo", "convert"); err == nil {
 		t.Fatal("a scan token must be single-use")
 	}
 	if got := len(h.controller.Snapshot().Jobs); got != 4 {
@@ -538,11 +538,11 @@ func TestReplacingDuplicatesRequeuesThemAsNewEntries(t *testing.T) {
 	if len(scan.Candidates) != 2 || !scan.Candidates[0].Duplicate || scan.Candidates[0].DuplicateState != string(model.JobCancelled) {
 		t.Fatalf("unexpected scan: %+v", scan.Candidates)
 	}
-	message, err := h.service.AddCandidates(scan.Token, []int{0, 1}, true, false)
+	message, err := h.service.AddCandidates(scan.Token, []int{0, 1}, true, false, 10, "photo", "convert")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if message != "已添加 2 个视频（其中 2 个替换了队列里的旧条目）" {
+	if message != "已添加 2 个文件（其中 2 个替换了队列里的旧条目）" {
 		t.Fatalf("message = %q", message)
 	}
 	queue := h.controller.Snapshot().Jobs
@@ -596,11 +596,11 @@ func TestEntriesInFlightAreNeverReplaced(t *testing.T) {
 	if scan.Candidates[0].Replaceable || !scan.Candidates[1].Replaceable {
 		t.Fatalf("only the waiting entry is replaceable: %+v", scan.Candidates)
 	}
-	message, err := h.service.AddCandidates(scan.Token, []int{0, 1}, true, false)
+	message, err := h.service.AddCandidates(scan.Token, []int{0, 1}, true, false, 10, "photo", "convert")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if message != "已添加 1 个视频（其中 1 个替换了队列里的旧条目）；1 个仍在队列中处理，已跳过" {
+	if message != "已添加 1 个文件（其中 1 个替换了队列里的旧条目）；1 个仍在队列中处理，已跳过" {
 		t.Fatalf("message = %q", message)
 	}
 	queue := h.controller.Snapshot().Jobs
@@ -1011,7 +1011,7 @@ func TestAddCandidatesMergeAndJobViews(t *testing.T) {
 			t.Fatalf("Handle(addCandidates) error = %v", err)
 		}
 		msgMap := raw.(map[string]string)
-		if msgMap["message"] != "已添加 12 个视频；合并为 1 条消息，另 1 个单独发送" {
+		if msgMap["message"] != "已添加 12 个文件；合并为 1 条消息，另 1 个单独发送" {
 			t.Fatalf("message = %q", msgMap["message"])
 		}
 		h.waitForSnapshot(12)
@@ -1109,11 +1109,11 @@ func TestAddCandidatesMergeAndJobViews(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		msg, err := svc.AddCandidates(scan.Token, []int{0, 1}, false, true)
+		msg, err := svc.AddCandidates(scan.Token, []int{0, 1}, false, true, 10, "photo", "convert")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if msg != "已添加 2 个视频；合并为 1 条消息" {
+		if msg != "已添加 2 个文件；合并为 1 条消息" {
 			t.Fatalf("message = %q", msg)
 		}
 		if _, err := svc.Handle("init", nil); err != nil {
@@ -1677,4 +1677,223 @@ func TestPostDropReconnectWatchdogTriggersRetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAddCandidatesSkipsDuplicateRestrictedImageCounts(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	folder := filepath.Join(h.root, "dup-restricted")
+	if err := demo.WriteSamples(folder, []demo.Sample{{Name: "cover.png", Size: 1024}, {Name: "fresh.jpg", Size: 1024}}); err != nil {
+		t.Fatal(err)
+	}
+	// Replace cover.png with a corrupt/unsupported image payload so it is marked ConvertUnsupported.
+	corruptPath := filepath.Join(folder, "cover.png")
+	if err := os.WriteFile(corruptPath, []byte("not-a-valid-png"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// First scan & add cover.png as document.
+	scan1, err := h.service.ScanPaths([]string{folder})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coverIdx := -1
+	for i, c := range scan1.Candidates {
+		if c.Name == "cover.png" {
+			coverIdx = i
+			break
+		}
+	}
+	if coverIdx < 0 {
+		t.Fatal("cover.png not found in scan")
+	}
+	if _, err := h.service.AddCandidates(scan1.Token, []int{coverIdx}, false, false, 10, "photo", "convert"); err != nil {
+		t.Fatalf("initial AddCandidates: %v", err)
+	}
+	h.waitForSnapshot(1)
+
+	// Second scan & pick both files with replaceDuplicates=false.
+	scan2, err := h.service.ScanPaths([]string{folder})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := h.service.AddCandidates(scan2.Token, []int{0, 1}, false, false, 10, "photo", "convert")
+	if err != nil {
+		t.Fatalf("second AddCandidates: %v", err)
+	}
+	if contains(msg, "改以原图文件发送") || contains(msg, "跳过受限图片") {
+		t.Fatalf("duplicate restricted image leaked into counts: %q", msg)
+	}
+
+	// Empty selection keeps scan token alive so user can retry.
+	scan3, err := h.service.ScanPaths([]string{folder})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.service.AddCandidates(scan3.Token, nil, false, false, 10, "photo", "convert"); err == nil {
+		t.Fatal("expected error on empty selection")
+	}
+	h.service.mu.Lock()
+	kept := h.service.scan != nil && h.service.scan.token == scan3.Token
+	h.service.mu.Unlock()
+	if !kept {
+		t.Fatal("expected scan token to remain valid after zero-selection error")
+	}
+}
+
+func TestGetThumbnailsPositiveAndNegativeCache(t *testing.T) {
+	h := newHarness(t, nil)
+	h.service.Start()
+	folder := filepath.Join(h.root, "thumbs")
+	if err := demo.WriteSamples(folder, []demo.Sample{{Name: "ok.jpg", Size: 1024}, {Name: "corrupt_after_scan.jpg", Size: 1024}, {Name: "bad.jpg", Size: 1024}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "bad.jpg"), []byte("broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scan, err := h.service.ScanPaths([]string{folder})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.service.AddCandidates(scan.Token, []int{0, 1, 2}, false, false, 10, "photo", "document"); err != nil {
+		t.Fatal(err)
+	}
+	h.waitForSnapshot(3)
+
+	// Corrupt the second image after scanning so it enters the decoder path
+	// and exercises permanent negative caching on decode failure.
+	corruptPath := filepath.Join(folder, "corrupt_after_scan.jpg")
+	if info, statErr := os.Stat(corruptPath); statErr == nil {
+		if err := os.WriteFile(corruptPath, []byte("broken"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(corruptPath, info.ModTime(), info.ModTime())
+	}
+
+	snap := h.controller.Snapshot()
+	var okID, corruptID, badID string
+	for _, j := range snap.Jobs {
+		switch j.Name {
+		case "ok.jpg":
+			okID = j.ID
+		case "corrupt_after_scan.jpg":
+			corruptID = j.ID
+		case "bad.jpg":
+			badID = j.ID
+		}
+	}
+	res := h.service.GetThumbnails([]string{okID, corruptID, badID, "non-existent"}, "", nil)
+	if !contains(res[okID], "data:image/jpeg;base64,") {
+		t.Fatalf("expected JPEG data URL for ok.jpg, got %q", res[okID])
+	}
+	if _, exists := res[corruptID]; exists {
+		t.Fatalf("expected corrupt_after_scan.jpg omitted from result, got %q", res[corruptID])
+	}
+	if _, exists := res[badID]; exists {
+		t.Fatalf("expected bad.jpg omitted from result, got %q", res[badID])
+	}
+	if _, exists := res["non-existent"]; exists {
+		t.Fatal("unexpected thumbnail for non-existent job id")
+	}
+	// Verify permanent decode failure is negatively cached while scan-flagged
+	// undecodable bad.jpg is skipped without decoding.
+	h.service.mu.Lock()
+	negCached := false
+	for k, v := range h.service.thumbCache {
+		if contains(k, "corrupt_after_scan.jpg") && v == "" {
+			negCached = true
+		}
+	}
+	h.service.mu.Unlock()
+	if !negCached {
+		t.Fatal("expected failed thumbnail to be negatively cached")
+	}
+}
+
+func TestAddCandidatesSkipRestrictedDoesNotRemoveExisting(t *testing.T) {
+	h := newHarness(t, nil)
+	h.service.Start()
+	folder := filepath.Join(h.root, "skip-dup")
+	if err := demo.WriteSamples(folder, []demo.Sample{{Name: "a_ok.jpg", Size: 1024}, {Name: "b_bad.jpg", Size: 1024}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "b_bad.jpg"), []byte("not-an-image"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scan1, err := h.service.ScanPaths([]string{folder})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.service.AddCandidates(scan1.Token, []int{0, 1}, false, false, 10, "document", "convert"); err != nil {
+		t.Fatal(err)
+	}
+	h.waitForSnapshot(2)
+
+	scan2, err := h.service.ScanPaths([]string{folder})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.service.AddCandidates(scan2.Token, []int{0, 1}, true, false, 10, "photo", "skip"); err != nil {
+		t.Fatal(err)
+	}
+	// The restricted duplicate b_bad.jpg was skipped, so its existing queue row must survive.
+	h.waitForSnapshot(2)
+	names := make(map[string]bool)
+	for _, j := range h.controller.Snapshot().Jobs {
+		names[j.Name] = true
+	}
+	if !names["a_ok.jpg"] || !names["b_bad.jpg"] {
+		t.Fatalf("expected both existing jobs preserved, got %+v", names)
+	}
+}
+
+func TestAddCandidatesAppliesLiveMaxUploadBytes(t *testing.T) {
+	h := newHarness(t, nil)
+	h.service.Start()
+	folder := filepath.Join(h.root, "offline-limit")
+	if err := demo.WriteSamples(folder, []demo.Sample{{Name: "big.mp4", Size: 4096}}); err != nil {
+		t.Fatal(err)
+	}
+	// Scan while disconnected (maxBytes == 0).
+	scan, err := h.service.ScanPaths([]string{folder})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scan.Candidates[0].Oversize {
+		t.Fatal("expected not oversize while disconnected")
+	}
+	// Connect before confirming AddCandidates with a smaller limit.
+	h.service.mu.Lock()
+	h.service.connected = true
+	h.service.identity.MaxUploadBytes = 1024
+	h.service.mu.Unlock()
+	if _, err := h.service.AddCandidates(scan.Token, []int{0}, false, false, 10, "photo", "convert"); err != nil {
+		t.Fatal(err)
+	}
+	h.waitForSnapshot(1)
+	if got := h.controller.Snapshot().Jobs[0].State; got != model.JobOversize {
+		t.Fatalf("expected oversize after live limit check, got %s", got)
+	}
+}
+
+func TestPruneLogsForRemovedJobsRaceSafe(t *testing.T) {
+	h := newHarness(t, nil)
+	h.service.Start()
+	h.service.mu.Lock()
+	h.service.frontReady = true
+	h.service.mu.Unlock()
+	for i := 0; i < 20; i++ {
+		h.service.appendLog(model.LogEntry{JobID: fmt.Sprintf("missing-%d", i), Kind: "sent", Summary: "done"})
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			h.service.appendLog(model.LogEntry{JobID: "live", Kind: "sent", Summary: "ok"})
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		h.service.pruneLogsForRemovedJobs()
+	}
+	<-done
 }

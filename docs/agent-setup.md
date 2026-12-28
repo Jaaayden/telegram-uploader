@@ -1,13 +1,13 @@
-# AI Agent Setup Playbook — Telegram Video Uploader
+# AI Agent Setup Playbook — Telegram Uploader
 
-This guide is written for AI coding agents (Antigravity, Codex, Cursor, etc.) installing or verifying **Telegram Video Uploader** (`Jaaayden/telegram-uploader`) on a user's machine.
+This guide is written for AI coding agents (Antigravity, Codex, Cursor, etc.) installing or verifying **Telegram Uploader** (`Jaaayden/telegram-uploader`) on a user's machine.
 
 > **Language note:** The desktop UI is currently Simplified Chinese (`zh-CN`) only.
 
 ## Security & Redaction Boundaries (Read First)
 
 - **Never** ask the user to paste their Telegram `Bot Token`, `API Hash`, `API ID`, or `SOCKS5` proxy password into chat, terminal logs, scripts, or repository files.
-- **Never** read, print, upload, or modify the OS keyring namespace `telegram-video-uploader` or the user's real data directory (`~/Library/Application Support/TelegramVideoUploader/` or `%AppData%\TelegramVideoUploader\`) unless the user explicitly asks to inspect a redacted issue.
+- **Never** read, print, upload, or modify the OS keyring namespaces `telegram-uploader` / `telegram-video-uploader` or the user's real data directory (`~/Library/Application Support/TelegramUploader/` or `%AppData%\TelegramUploader\`, and legacy `TelegramVideoUploader`) unless the user explicitly asks to inspect a redacted issue.
 - Only use official GitHub Releases assets from `https://github.com/Jaaayden/telegram-uploader/releases/latest` and verify them against `SHA256SUMS` from the same release.
 - Treat `crash-*.log` files as sensitive (unredacted Go runtime output). Never paste them verbatim without warning the user.
 
@@ -16,11 +16,11 @@ This guide is written for AI coding agents (Antigravity, Codex, Cursor, etc.) in
 Run a read-only probe:
 
 - **macOS / Linux:** `uname -s && uname -m`
-  - `Darwin` + `arm64` → asset `TelegramVideoUploader-macos-arm64.zip` (requires macOS 12+)
-  - `Darwin` + `x86_64` → asset `TelegramVideoUploader-macos-x86_64.zip` (requires macOS 12+)
+  - `Darwin` + `arm64` → asset `TelegramUploader-macos-arm64.zip` (requires macOS 12+)
+  - `Darwin` + `x86_64` → asset `TelegramUploader-macos-x86_64.zip` (requires macOS 12+)
   - `Linux` → no prebuilt GUI release binary exists; stop and explain (source/CI stub only).
 - **Windows (PowerShell):** `[Environment]::Is64BitOperatingSystem; $env:PROCESSOR_ARCHITECTURE`
-  - `AMD64` (Windows 10/11 64-bit) → asset `TelegramVideoUploader-windows-amd64.exe`
+  - `AMD64` (Windows 10/11 64-bit) → asset `TelegramUploader-windows-amd64.exe`
 
 ## 2. Download Latest Stable Release & Verify Checksum
 
@@ -28,7 +28,7 @@ Fetch the latest **stable** release (`releases/latest`, not `nightly`):
 
 ```bash
 # macOS (adjust ASSET to match architecture)
-ASSET="TelegramVideoUploader-macos-arm64.zip"
+ASSET="TelegramUploader-macos-arm64.zip"
 TMPDIR="$(mktemp -d)"
 curl -fL "https://github.com/Jaaayden/telegram-uploader/releases/latest/download/$ASSET" -o "$TMPDIR/$ASSET"
 curl -fL "https://github.com/Jaaayden/telegram-uploader/releases/latest/download/SHA256SUMS" -o "$TMPDIR/SHA256SUMS"
@@ -37,7 +37,7 @@ curl -fL "https://github.com/Jaaayden/telegram-uploader/releases/latest/download
 
 ```powershell
 # Windows PowerShell
-$Asset = "TelegramVideoUploader-windows-amd64.exe"
+$Asset = "TelegramUploader-windows-amd64.exe"
 $Tmp = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("tvu-" + [guid]::NewGuid()))
 Invoke-WebRequest "https://github.com/Jaaayden/telegram-uploader/releases/latest/download/$Asset" -OutFile "$Tmp\$Asset"
 Invoke-WebRequest "https://github.com/Jaaayden/telegram-uploader/releases/latest/download/SHA256SUMS" -OutFile "$Tmp\SHA256SUMS"
@@ -53,18 +53,18 @@ if ($Actual -ne $Expected.ToLower()) { throw "SHA-256 mismatch: $Actual != $Expe
 1. Extract the zip and move the bundle to `/Applications` (required so in-app updates do not hit read-only App Translocation):
    ```bash
    ditto -x -k "$TMPDIR/$ASSET" "$TMPDIR/out"
-   rm -rf /Applications/TelegramVideoUploader.app
-   mv "$TMPDIR/out/TelegramVideoUploader.app" /Applications/
+   rm -rf /Applications/TelegramUploader.app
+   mv "$TMPDIR/out/TelegramUploader.app" /Applications/
    ```
-   *(Ask the user before overwriting an existing `/Applications/TelegramVideoUploader.app` if unsure whether it is running.)*
+   *(Ask the user before overwriting an existing `/Applications/TelegramUploader.app` if unsure whether it is running.)*
 2. Release builds are ad-hoc signed (not Apple-notarized). With the user's approval, clear the quarantine attribute so Gatekeeper allows launch:
    ```bash
-   xattr -dr com.apple.quarantine /Applications/TelegramVideoUploader.app
+   xattr -dr com.apple.quarantine /Applications/TelegramUploader.app
    ```
 
 ### Windows
 
-1. Move `$Tmp\TelegramVideoUploader-windows-amd64.exe` to a **user-writable** folder (required for in-app updates, e.g., `$env:LOCALAPPDATA\Programs\TelegramVideoUploader\`).
+1. Move `$Tmp\TelegramUploader-windows-amd64.exe` to a **user-writable** folder (required for in-app updates, e.g., `$env:LOCALAPPDATA\Programs\TelegramUploader\`).
 2. Check that Microsoft Edge WebView2 Runtime is available (built into Windows 11 and updated Windows 10). If missing, direct the user to Microsoft's Evergreen WebView2 Runtime installer; the app also displays the official URL on launch.
 3. SmartScreen may warn "Unknown publisher" because releases are not yet code-signed — let the user choose **More info → Run anyway**.
 
@@ -74,16 +74,16 @@ Verify the installed binary without touching real credentials or queues:
 
 ```bash
 # macOS
-/Applications/TelegramVideoUploader.app/Contents/MacOS/TelegramVideoUploader --version
+/Applications/TelegramUploader.app/Contents/MacOS/TelegramUploader --version
 # Optional safe demo launch (uses isolated temp data dir and in-memory mock secrets):
-/Applications/TelegramVideoUploader.app/Contents/MacOS/TelegramVideoUploader --demo
+/Applications/TelegramUploader.app/Contents/MacOS/TelegramUploader --demo
 ```
 
 ```powershell
 # Windows
-& "$InstallDir\TelegramVideoUploader-windows-amd64.exe" --version
+& "$InstallDir\TelegramUploader-windows-amd64.exe" --version
 # Optional safe demo launch:
-& "$InstallDir\TelegramVideoUploader-windows-amd64.exe" --demo
+& "$InstallDir\TelegramUploader-windows-amd64.exe" --demo
 ```
 
 Clean up `$TMPDIR` / `$Tmp` after verification succeeds.

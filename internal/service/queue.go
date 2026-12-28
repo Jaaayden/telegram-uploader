@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	coreapp "github.com/Jaaayden/telegram-uploader/internal/app"
+	"github.com/Jaaayden/telegram-uploader/internal/media"
 	"github.com/Jaaayden/telegram-uploader/internal/model"
 	"github.com/Jaaayden/telegram-uploader/internal/scanner"
 )
@@ -38,8 +40,16 @@ type Candidate struct {
 	DuplicateState string `json:"duplicateState,omitempty"`
 	Replaceable    bool   `json:"replaceable,omitempty"`
 	// Similar means a different file with the same name and size is already
-	// queued — probably a copy of the same video.
+	// queued — probably a copy of the same file.
 	Similar bool `json:"similar,omitempty"`
+	// Media metadata for images and mixed-media queues.
+	MediaKind          string `json:"mediaKind,omitempty"`
+	Width              int    `json:"width,omitempty"`
+	Height             int    `json:"height,omitempty"`
+	Format             string `json:"format,omitempty"`
+	PhotoIssue         string `json:"photoIssue,omitempty"`
+	NeedsConvert       bool   `json:"needsConvert,omitempty"`
+	ConvertUnsupported bool   `json:"convertUnsupported,omitempty"`
 }
 
 // ScanView is the result of scanning chosen or dropped files and folders.
@@ -51,7 +61,7 @@ type ScanView struct {
 	Candidates []Candidate `json:"candidates"`
 }
 
-func canonicalPathKey(path string) string {
+func canonicalPathKeyCached(path string, dirCache map[string]string) string {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return ""
@@ -59,7 +69,17 @@ func canonicalPathKey(path string) string {
 	if absolute, err := filepath.Abs(path); err == nil {
 		path = absolute
 	}
-	path = filepath.Clean(path)
+	dir := filepath.Dir(path)
+	resolvedDir, ok := dirCache[dir]
+	if !ok {
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			resolvedDir = r
+		} else {
+			resolvedDir = dir
+		}
+		dirCache[dir] = resolvedDir
+	}
+	path = filepath.Clean(filepath.Join(resolvedDir, filepath.Base(path)))
 	if runtime.GOOS == "windows" {
 		path = strings.ToLower(path)
 	}
@@ -80,7 +100,7 @@ func replaceableState(state model.JobState) bool {
 // AddFolder lets the user choose a folder and scans it.
 func (s *Service) AddFolder() (ScanView, error) {
 	return s.pickAndScan(func() ([]string, error) {
-		folder, err := s.host.PickFolder("选择包含 MP4 视频的文件夹")
+		folder, err := s.host.PickFolder("选择包含视频或图片的文件夹")
 		if err != nil || folder == "" {
 			return nil, err
 		}
@@ -88,19 +108,27 @@ func (s *Service) AddFolder() (ScanView, error) {
 	})
 }
 
-// AddFiles lets the user choose individual videos and scans them.
+// AddFiles lets the user choose individual videos or images and scans them.
 func (s *Service) AddFiles() (ScanView, error) {
-	return s.pickAndScan(func() ([]string, error) { return s.host.PickFiles("选择要上传的 MP4 视频") })
+	return s.pickAndScan(func() ([]string, error) { return s.host.PickFiles("选择要上传的视频或图片") })
 }
 
 func (s *Service) pickAndScan(pick func() ([]string, error)) (ScanView, error) {
 	s.mu.Lock()
-	busy := s.moveActive
-	s.mu.Unlock()
-	if busy {
-		return ScanView{}, errors.New("请等待当前文件移动完成，再添加视频")
+	if s.moveActive {
+		s.mu.Unlock()
+		return ScanView{}, errors.New("请等待当前文件移动完成，再添加文件")
 	}
+	if s.scanning || s.picking {
+		s.mu.Unlock()
+		return ScanView{}, errors.New("正在选择或扫描文件，请稍候")
+	}
+	s.picking = true
+	s.mu.Unlock()
 	paths, err := pick()
+	s.mu.Lock()
+	s.picking = false
+	s.mu.Unlock()
 	if err != nil {
 		return ScanView{}, err
 	}
@@ -128,10 +156,13 @@ func (s *Service) DropPaths(paths []string) {
 // videos and compares them with the queue. Nothing is queued until
 // AddCandidates is called.
 func (s *Service) ScanPaths(paths []string) (ScanView, error) {
+	if len(paths) == 0 {
+		return ScanView{Candidates: []Candidate{}}, nil
+	}
 	s.mu.Lock()
 	if s.moveActive {
 		s.mu.Unlock()
-		return ScanView{}, errors.New("请等待当前文件移动完成，再添加视频")
+		return ScanView{}, errors.New("请等待当前文件移动完成，再添加文件")
 	}
 	if s.scanning {
 		s.mu.Unlock()
@@ -156,6 +187,7 @@ func (s *Service) ScanPaths(paths []string) (ScanView, error) {
 	if err != nil {
 		return ScanView{}, fmt.Errorf("扫描失败：%w", err)
 	}
+	inspectScannedImages(s.rootCtx, scanned.Jobs)
 	source := filepath.Clean(paths[0])
 	if len(paths) > 1 {
 		source = fmt.Sprintf("%s 等 %d 项", filepath.Base(source), len(paths))
@@ -166,17 +198,23 @@ func (s *Service) ScanPaths(paths []string) (ScanView, error) {
 		}
 	}
 
+	liveSnap := s.controller.Snapshot()
 	s.mu.Lock()
-	// One pass over the queue builds both lookups; each candidate is then O(1).
+	queueJobs := liveSnap.Jobs
+	if !s.hasAppliedSnapshot && len(liveSnap.Jobs) == 0 && len(s.snapshot.Jobs) > 0 {
+		queueJobs = s.snapshot.Jobs
+	}
+	// One pass over the latest queue builds both lookups; each candidate is then O(1).
 	type nameSize struct {
 		name string
 		size int64
 	}
-	byPath := make(map[string]*model.Job, len(s.snapshot.Jobs))
-	byNameSize := make(map[nameSize]struct{}, len(s.snapshot.Jobs))
-	for index := range s.snapshot.Jobs {
-		job := &s.snapshot.Jobs[index]
-		byPath[canonicalPathKey(job.Path)] = job
+	dirCache := make(map[string]string)
+	byPath := make(map[string]*model.Job, len(queueJobs))
+	byNameSize := make(map[nameSize]struct{}, len(queueJobs))
+	for index := range queueJobs {
+		job := &queueJobs[index]
+		byPath[canonicalPathKeyCached(job.Path, dirCache)] = job
 		byNameSize[nameSize{strings.ToLower(job.Name), job.Size}] = struct{}{}
 	}
 	s.scanCounter++
@@ -188,12 +226,19 @@ func (s *Service) ScanPaths(paths []string) (ScanView, error) {
 	view := ScanView{Token: result.token, Source: source, Ignored: scanned.Ignored, Candidates: make([]Candidate, len(scanned.Jobs))}
 	for index, candidate := range scanned.Jobs {
 		item := Candidate{
-			Name:     candidate.Name,
-			Folder:   filepath.Dir(candidate.Path),
-			Size:     candidate.Size,
-			Oversize: candidate.State == model.JobOversize,
+			Name:               candidate.Name,
+			Folder:             filepath.Dir(candidate.Path),
+			Size:               candidate.Size,
+			Oversize:           candidate.State == model.JobOversize,
+			MediaKind:          string(candidate.EffectiveMediaKind()),
+			Width:              candidate.ImageMetadata.Width,
+			Height:             candidate.ImageMetadata.Height,
+			Format:             candidate.ImageMetadata.Format,
+			PhotoIssue:         candidate.ImageMetadata.PhotoIssue,
+			NeedsConvert:       candidate.ImageMetadata.NeedsConvert,
+			ConvertUnsupported: candidate.ImageMetadata.ConvertUnsupported,
 		}
-		if existing, ok := byPath[canonicalPathKey(candidate.Path)]; ok {
+		if existing, ok := byPath[canonicalPathKeyCached(candidate.Path, dirCache)]; ok {
 			result.existing[index] = existing.ID
 			item.Duplicate = true
 			item.DuplicateState = string(existing.State)
@@ -208,12 +253,81 @@ func (s *Service) ScanPaths(paths []string) (ScanView, error) {
 	return view, nil
 }
 
+func inspectScannedImages(ctx context.Context, jobs []model.Job) {
+	var imageIndexes []int
+	for i := range jobs {
+		if jobs[i].EffectiveMediaKind() == model.MediaImage {
+			imageIndexes = append(imageIndexes, i)
+		}
+	}
+	if len(imageIndexes) == 0 {
+		return
+	}
+	inspectOne := func(idx int) {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		if jobs[idx].Size <= 0 {
+			jobs[idx].ImageMetadata = model.ImageMetadata{
+				NeedsConvert:       true,
+				ConvertUnsupported: true,
+				PhotoIssue:         "图片文件为空，无法上传",
+			}
+			return
+		}
+		meta, err := media.InspectImage(jobs[idx].Path)
+		if err != nil {
+			issue := "图片文件无法读取"
+			if errors.Is(err, media.ErrInvalidImage) {
+				issue = "图片分辨率过高或无法本地解码（可改以原图文件发送）"
+			}
+			jobs[idx].ImageMetadata = model.ImageMetadata{
+				NeedsConvert:       true,
+				ConvertUnsupported: true,
+				PhotoIssue:         issue,
+			}
+			return
+		}
+		jobs[idx].ImageMetadata = meta
+	}
+	if len(imageIndexes) <= 4 {
+		for _, idx := range imageIndexes {
+			inspectOne(idx)
+		}
+		return
+	}
+	workCh := make(chan int, len(imageIndexes))
+	for _, idx := range imageIndexes {
+		workCh <- idx
+	}
+	close(workCh)
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range workCh {
+				inspectOne(idx)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 // AddCandidates queues the chosen files of a previous scan. A chosen file
 // that is already queued is skipped unless replaceDuplicates is set, in which
 // case its old entry is removed and the file is queued again from scratch.
-// When merge is true, newly queued videos are grouped into Telegram albums of
-// up to model.MaxAlbumSize items.
-func (s *Service) AddCandidates(token string, indexes []int, replaceDuplicates bool, merge bool) (string, error) {
+// When merge is true, newly queued items are grouped into Telegram albums of
+// up to mergeSize (2..model.MaxAlbumSize) compatible items.
+func (s *Service) AddCandidates(
+	token string,
+	indexes []int,
+	replaceDuplicates bool,
+	merge bool,
+	mergeSize int,
+	imageMode string,
+	restrictedAction string,
+) (string, error) {
 	s.mu.Lock()
 	result := s.scan
 	if result == nil || result.token != token {
@@ -222,11 +336,36 @@ func (s *Service) AddCandidates(token string, indexes []int, replaceDuplicates b
 	}
 	if s.moveActive {
 		s.mu.Unlock()
-		return "", errors.New("请等待当前文件移动完成，再添加视频")
+		return "", errors.New("请等待当前文件移动完成，再添加文件")
+	}
+	if s.adding {
+		s.mu.Unlock()
+		return "", errors.New("正在加入队列，请稍候")
+	}
+	s.adding = true
+	maxBytes := int64(0)
+	if s.connected {
+		maxBytes = s.identity.MaxUploadBytes
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.adding = false
+		s.mu.Unlock()
+	}()
+
+	sendMode := model.ImageSendPhoto
+	if imageMode == string(model.ImageSendDocument) {
+		sendMode = model.ImageSendDocument
+	}
+	if restrictedAction != "document" && restrictedAction != "skip" {
+		restrictedAction = "convert"
 	}
 	selected := make([]model.Job, 0, len(indexes))
 	var replace []string
 	seen := make(map[int]struct{}, len(indexes))
+	skippedRestricted := 0
+	downgradedIDs := make(map[string]struct{})
 	for _, index := range indexes {
 		if index < 0 || index >= len(result.candidates) {
 			continue
@@ -235,18 +374,55 @@ func (s *Service) AddCandidates(token string, indexes []int, replaceDuplicates b
 			continue
 		}
 		seen[index] = struct{}{}
-		if existing := result.existing[index]; existing != "" {
-			if !replaceDuplicates {
-				continue
+		existing := result.existing[index]
+		if existing != "" && !replaceDuplicates {
+			continue
+		}
+		job := result.candidates[index]
+		if maxBytes > 0 {
+			if job.Size > maxBytes {
+				job.State = model.JobOversize
+			} else if job.State == model.JobOversize {
+				job.State = model.JobQueued
 			}
+		}
+		downgraded := false
+		if job.EffectiveMediaKind() == model.MediaImage {
+			if sendMode == model.ImageSendDocument {
+				job.ImageSendMode = model.ImageSendDocument
+			} else if job.ImageMetadata.NeedsConvert || job.ImageMetadata.ConvertUnsupported {
+				switch restrictedAction {
+				case "skip":
+					skippedRestricted++
+					continue
+				case "document":
+					job.ImageSendMode = model.ImageSendDocument
+					downgraded = true
+				default: // "convert"
+					if job.ImageMetadata.ConvertUnsupported {
+						job.ImageSendMode = model.ImageSendDocument
+						downgraded = true
+					} else {
+						job.ImageSendMode = model.ImageSendPhoto
+					}
+				}
+			} else {
+				job.ImageSendMode = model.ImageSendPhoto
+			}
+		}
+		if existing != "" {
 			replace = append(replace, existing)
 		}
-		selected = append(selected, result.candidates[index])
+		if downgraded && job.State != model.JobOversize {
+			downgradedIDs[job.ID] = struct{}{}
+		}
+		selected = append(selected, job)
 	}
-	s.scan = nil
-	s.mu.Unlock()
 	if len(selected) == 0 {
-		return "", errors.New("没有选择可添加的视频")
+		if skippedRestricted > 0 {
+			return "", fmt.Errorf("已跳过 %d 张受限图片，没有可加入队列的文件", skippedRestricted)
+		}
+		return "", errors.New("没有选择可添加的文件")
 	}
 
 	replaced := 0
@@ -274,7 +450,10 @@ func (s *Service) AddCandidates(token string, indexes []int, replaceDuplicates b
 	var addRes coreapp.AddResult
 	if merge {
 		var err error
-		addRes, err = s.controller.AddMergedJobs(selected)
+		if mergeSize < 2 || mergeSize > model.MaxAlbumSize {
+			mergeSize = model.MaxAlbumSize
+		}
+		addRes, err = s.controller.AddMergedJobsWithSize(selected, mergeSize)
 		if err != nil {
 			return "", err
 		}
@@ -285,11 +464,25 @@ func (s *Service) AddCandidates(token string, indexes []int, replaceDuplicates b
 		}
 		addRes.Added = added
 	}
+	s.mu.Lock()
+	if s.scan != nil && s.scan.token == token {
+		s.scan = nil
+	}
+	s.mu.Unlock()
 	s.scheduler.RetryDue()
 
-	parts := []string{fmt.Sprintf("已添加 %d 个视频", addRes.Added)}
+	downgradedDocument := 0
+	if len(downgradedIDs) > 0 {
+		for _, job := range s.controller.Snapshot().Jobs {
+			if _, ok := downgradedIDs[job.ID]; ok {
+				downgradedDocument++
+			}
+		}
+	}
+
+	parts := []string{fmt.Sprintf("已添加 %d 个文件", addRes.Added)}
 	if replaced > 0 {
-		parts[0] = fmt.Sprintf("已添加 %d 个视频（其中 %d 个替换了队列里的旧条目）", addRes.Added, replaced)
+		parts[0] = fmt.Sprintf("已添加 %d 个文件（其中 %d 个替换了队列里的旧条目）", addRes.Added, replaced)
 	}
 	if addRes.Groups > 0 {
 		groupNote := fmt.Sprintf("合并为 %d 条消息", addRes.Groups)
@@ -297,11 +490,52 @@ func (s *Service) AddCandidates(token string, indexes []int, replaceDuplicates b
 			groupNote = fmt.Sprintf("合并为 %d 条消息，另 %d 个单独发送", addRes.Groups, addRes.Singles)
 		}
 		parts = append(parts, groupNote)
+	} else if merge && addRes.Singles > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个文件已单独发送（原图文件与相册图/视频不可混组）", addRes.Singles))
+	}
+	if downgradedDocument > 0 {
+		parts = append(parts, fmt.Sprintf("%d 张图片改以原图文件发送", downgradedDocument))
+	}
+	if skippedRestricted > 0 {
+		parts = append(parts, fmt.Sprintf("已跳过 %d 张受限图片", skippedRestricted))
 	}
 	if skipped := len(selected) - addRes.Added; skipped > 0 {
 		parts = append(parts, fmt.Sprintf("%d 个仍在队列中处理，已跳过", skipped))
 	}
 	return strings.Join(parts, "；"), nil
+}
+
+// GroupJobs merges selected compatible editable rows into one media group.
+func (s *Service) GroupJobs(ids []string) (string, error) {
+	s.mu.Lock()
+	moving := s.moveActive
+	s.mu.Unlock()
+	if moving {
+		return "", errors.New("文件移动进行中，不能合并分组")
+	}
+	count, err := s.controller.GroupJobs(ids)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("已将 %d 个文件合并为一组", count), nil
+}
+
+// UngroupJobs detaches selected editable rows from their media groups.
+func (s *Service) UngroupJobs(ids []string) (string, error) {
+	s.mu.Lock()
+	moving := s.moveActive
+	s.mu.Unlock()
+	if moving {
+		return "", errors.New("文件移动进行中，不能拆分分组")
+	}
+	count, err := s.controller.UngroupJobs(ids)
+	if err != nil {
+		return "", err
+	}
+	if count == 0 {
+		return "所选条目当前没有可拆分的合并组", nil
+	}
+	return fmt.Sprintf("已拆分 %d 个文件为单独发送", count), nil
 }
 
 // DiscardScan forgets a scan the user dismissed.
@@ -322,7 +556,7 @@ func (s *Service) StartUploads() error {
 	channelID := s.snapshot.Channel.ID
 	s.mu.Unlock()
 	if !runnable {
-		return errors.New("队列里没有待上传的视频")
+		return errors.New("队列里没有待上传的文件")
 	}
 	if !connected {
 		s.ensureConnection()
@@ -369,7 +603,7 @@ func (s *Service) beginUploads(scheduled bool) error {
 		return err
 	}
 
-	message := "上传已开始，视频会按队列顺序发送"
+	message := "上传已开始，文件会按队列顺序发送"
 	if scheduled {
 		message = "定时时间到，上传已自动开始"
 	}
@@ -570,28 +804,28 @@ func (s *Service) MoveJobs(mode string, ids []string) error {
 	switch mode {
 	case "selected":
 		moveMode = coreapp.MoveSelected
-		pickerText = "选择存放所选视频的文件夹"
+		pickerText = "选择存放所选文件的文件夹"
 		label = "所选文件"
 	case "oversize", "":
 		moveMode = coreapp.MoveOversize
-		pickerText = "选择存放超限视频的文件夹"
+		pickerText = "选择存放超限文件的文件夹"
 		label = "超限文件"
 	case "failed":
 		moveMode = coreapp.MoveFailed
-		pickerText = "选择存放失败视频的文件夹"
+		pickerText = "选择存放失败文件的文件夹"
 		label = "失败文件"
 	case "sent":
 		moveMode = coreapp.MoveSent
-		pickerText = "选择存放已发送视频的文件夹"
+		pickerText = "选择存放已发送文件的文件夹"
 		label = "已发送文件"
 	case "attention":
 		moveMode = coreapp.MoveAttention
-		pickerText = "选择存放待处理视频的文件夹"
+		pickerText = "选择存放待处理文件的文件夹"
 		label = "待处理文件"
 	case "all":
 		moveMode = coreapp.MoveAllMovable
-		pickerText = "选择移动视频的目标文件夹"
-		label = "视频文件"
+		pickerText = "选择移动文件的目标文件夹"
+		label = "文件"
 	default:
 		return errors.New("不支持的移动方式")
 	}

@@ -18,6 +18,14 @@ func renameNoReplace(source, destination string) error {
 	// unlink preserves the no-replace property for the regular files accepted
 	// by this package.
 	if err := os.Link(source, destination); err != nil {
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EOPNOTSUPP) {
+			if _, statErr := os.Lstat(destination); statErr == nil {
+				return os.ErrExist
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return statErr
+			}
+			return os.Rename(source, destination)
+		}
 		return err
 	}
 	if err := os.Remove(source); err != nil {

@@ -336,7 +336,9 @@ func (c *Client) Run(ctx context.Context) (retErr error) {
 		username, _ := status.User.GetUsername()
 		c.mu.Lock()
 		c.api = c.raw.API()
-		c.uploadAPI = tg.NewClient(c.flood.wrap(uploadPool))
+		// Keep flood-wait handling inside resumableUpload so workers release
+		// their concurrency slot and part buffer before sleeping.
+		c.uploadAPI = tg.NewClient(uploadPool)
 		c.runCtx = runCtx
 		c.identity = Identity{BotID: status.User.ID, Username: username, MaxUploadBytes: maxBytes, MaxUploadExact: maxUploadExact}
 		c.mu.Unlock()

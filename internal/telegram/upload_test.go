@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -404,7 +405,7 @@ func (i *captureUploadMediaInvoker) Invoke(_ context.Context, input bin.Encoder,
 func TestBuildUploadedVideoMediaSetsNosoundVideo(t *testing.T) {
 	invoker := &captureUploadMediaInvoker{}
 	api := tg.NewClient(invoker)
-	video := buildUploadedVideoMedia(&tg.InputFile{ID: 99, Parts: 1, Name: "clip.mp4"}, UploadRequest{
+	video := buildUploadedMedia(&tg.InputFile{ID: 99, Parts: 1, Name: "clip.mp4"}, UploadRequest{
 		Name:    "clip.mp4",
 		Caption: "hello",
 		Metadata: model.VideoMetadata{
@@ -488,12 +489,44 @@ func (f *falsePartSaver) UploadSaveBigFilePart(context.Context, *tg.UploadSaveBi
 
 func TestResumableSavePartStopsAfterRepeatedFalse(t *testing.T) {
 	saver := &falsePartSaver{}
-	u := &resumableUpload{api: saver}
-	err := u.savePart(context.Background(), 12345, 0, 2, []byte("abc"))
+	u := &resumableUpload{
+		api:      saver,
+		file:     bytes.NewReader([]byte("abc")),
+		size:     3,
+		partSize: 3,
+	}
+	err := u.uploadPart(context.Background(), 12345, 0, 1, 3)
 	if err == nil {
-		t.Fatal("savePart() = nil error, want error after repeated false acknowledgements")
+		t.Fatal("uploadPart() = nil error, want error after repeated false acknowledgements")
 	}
 	if saver.calls != maxPartFalseRetries {
 		t.Fatalf("calls = %d, want %d", saver.calls, maxPartFalseRetries)
+	}
+}
+
+func TestBuildUploadedMediaForImages(t *testing.T) {
+	inputFile := &tg.InputFile{ID: 1, Parts: 1, Name: "photo.jpg"}
+
+	// Photo mode -> InputMediaUploadedPhoto
+	photoOpt := buildUploadedMedia(inputFile, UploadRequest{
+		Name:          "photo.jpg",
+		Caption:       "my caption",
+		MediaKind:     model.MediaImage,
+		ImageSendMode: model.ImageSendPhoto,
+	})
+	if _, ok := photoOpt.(*message.UploadedPhotoBuilder); !ok {
+		t.Fatalf("photo mode returned %T, want *message.UploadedPhotoBuilder", photoOpt)
+	}
+
+	// Document mode -> InputMediaUploadedDocument with ForceFile and ImageSize attribute
+	docOpt := buildUploadedMedia(inputFile, UploadRequest{
+		Name:          "raw.png",
+		Caption:       "raw",
+		MediaKind:     model.MediaImage,
+		ImageSendMode: model.ImageSendDocument,
+		ImageMetadata: model.ImageMetadata{Format: "png", MIME: "image/png", Width: 1920, Height: 1080},
+	})
+	if _, ok := docOpt.(*message.UploadedDocumentBuilder); !ok {
+		t.Fatalf("document mode returned %T, want *message.UploadedDocumentBuilder", docOpt)
 	}
 }

@@ -11,7 +11,7 @@ import (
 // WaitProcessExit blocks until the process with the given id has exited or
 // the timeout elapses. A process that cannot be opened is treated as gone.
 func WaitProcessExit(pid int, timeout time.Duration) {
-	if pid <= 0 {
+	if pid <= 0 || timeout <= 0 {
 		return
 	}
 	handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))

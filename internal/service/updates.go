@@ -28,6 +28,7 @@ type updateState struct {
 	cancel      context.CancelFunc
 	checkedAt   time.Time
 	installHint string
+	installing  bool
 	cleaned     sync.Once
 }
 
@@ -270,17 +271,29 @@ func (s *Service) InstallUpdate() error {
 		return errors.New("这个构建不支持应用内更新")
 	}
 	s.mu.Lock()
+	if s.update.installing {
+		s.mu.Unlock()
+		return errors.New("正在安装更新，请稍候")
+	}
 	staged := s.update.staged
 	ready := s.update.status == "ready" && staged != ""
-	s.mu.Unlock()
 	if !ready {
+		s.mu.Unlock()
 		return errors.New("更新还没有下载完成")
 	}
+	s.update.installing = true
+	s.mu.Unlock()
 	if s.controller.Snapshot().Running {
+		s.mu.Lock()
+		s.update.installing = false
+		s.mu.Unlock()
 		return errors.New("上传进行中；请等队列结束或暂停后再重启更新")
 	}
 	installed, err := s.updater.Install(staged)
 	if err != nil {
+		s.mu.Lock()
+		s.update.installing = false
+		s.mu.Unlock()
 		return err
 	}
 	_ = diagnostics.Logf("update_installed path=%q", installed.Path)

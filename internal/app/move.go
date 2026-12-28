@@ -138,9 +138,7 @@ func (c *Controller) MoveJobs(
 		job         model.Job
 		destination string
 	}
-	var items []item
-	var total int64
-	seenDest := make(map[string]struct{})
+	var candidates []item
 	for i, job := range c.jobs {
 		if _, pending := c.pendingRemoval[job.ID]; pending {
 			continue
@@ -148,32 +146,36 @@ func (c *Controller) MoveJobs(
 		if !matchesMoveMode(job, mode, selected) {
 			continue
 		}
-		destination, pathErr := safeMoveDestination(destinationDir, job.Name)
+		candidates = append(candidates, item{index: i, job: job})
+	}
+	c.mu.RUnlock()
+
+	var items []item
+	var total int64
+	seenDest := make(map[string]struct{})
+	for _, cand := range candidates {
+		destination, pathErr := safeMoveDestination(destinationDir, cand.job.Name)
 		if pathErr != nil {
-			c.mu.RUnlock()
 			return 0, pathErr
 		}
 		destKey := canonicalDestKey(destination)
 		if _, dup := seenDest[destKey]; dup {
-			c.mu.RUnlock()
-			return 0, fmt.Errorf("目标文件夹里存在重名文件冲突，不会覆盖：%s", job.Name)
+			return 0, fmt.Errorf("目标文件夹里存在重名文件冲突，不会覆盖：%s", cand.job.Name)
 		}
 		seenDest[destKey] = struct{}{}
-		if canonicalDestKey(job.Path) == destKey {
+		if canonicalDestKey(cand.job.Path) == destKey {
 			// Already at the destination folder.
 			continue
 		}
 		if _, statErr := os.Lstat(destination); statErr == nil {
-			c.mu.RUnlock()
 			return 0, fmt.Errorf("目标文件已存在，不会覆盖：%s", destination)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			c.mu.RUnlock()
 			return 0, fmt.Errorf("检查目标文件失败：%w", statErr)
 		}
-		items = append(items, item{index: i, job: job, destination: destination})
-		total += job.Size
+		cand.destination = destination
+		items = append(items, cand)
+		total += cand.job.Size
 	}
-	c.mu.RUnlock()
 	if len(items) == 0 {
 		return 0, emptyMoveError(mode)
 	}
@@ -259,6 +261,7 @@ func (c *Controller) MoveJobs(
 			c.jobs[current.index].GroupID = ""
 			c.jobs[current.index].Staged = nil
 			clearResume(&c.jobs[current.index])
+			cleanupSingleMemberEditableGroups(c.jobs, nil)
 			c.queueRevision++
 			c.notifyLocked()
 		}

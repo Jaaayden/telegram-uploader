@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -331,5 +332,30 @@ func TestMissingPartsErrorsAreRecognised(t *testing.T) {
 		if isMissingPartsError(err) {
 			t.Errorf("%v must not be treated as lost parts", err)
 		}
+	}
+}
+
+type shortReaderAt struct {
+	data []byte
+}
+
+func (s shortReaderAt) ReadAt(p []byte, _ int64) (int, error) {
+	n := copy(p, s.data)
+	return n, io.EOF
+}
+
+func TestResumableUploadRejectsShortLastPart(t *testing.T) {
+	saver := &falsePartSaver{}
+	u := &resumableUpload{
+		api:      saver,
+		file:     shortReaderAt{data: []byte("ab")},
+		size:     10,
+		partSize: 10,
+	}
+	if err := u.uploadPart(context.Background(), 99, 0, 1, 10); err == nil {
+		t.Fatal("expected short read on last part to fail without uploading stale buffer bytes")
+	}
+	if saver.calls != 0 {
+		t.Fatalf("expected 0 RPC calls on short read, got %d", saver.calls)
 	}
 }

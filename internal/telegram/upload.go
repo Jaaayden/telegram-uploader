@@ -14,8 +14,10 @@ import (
 	"github.com/gotd/td/telegram/message/unpack"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 
 	"github.com/Jaaayden/telegram-uploader/internal/diagnostics"
+	"github.com/Jaaayden/telegram-uploader/internal/media"
 	"github.com/Jaaayden/telegram-uploader/internal/model"
 )
 
@@ -276,14 +278,16 @@ func (c *Client) CommitPreparedVideo(ctx context.Context, prepared *PreparedUplo
 			return prepared.repair(requestCtx, prepared.path, request.File, request.OnRepair)
 		}
 	}
-	video := buildUploadedVideoMedia(prepared.inputFile, request)
+	buildMedia := func() message.MediaOption {
+		return buildUploadedMedia(prepared.inputFile, request)
+	}
 	return c.commitUploadedVideo(&uploadedVideo{
-		ctx:     requestCtx,
-		api:     api,
-		engine:  newUploadEngine(api, nil, c.currentUploadConcurrency()),
-		request: request,
-		media:   video,
-		repair:  repair,
+		ctx:        requestCtx,
+		api:        api,
+		engine:     newUploadEngine(api, nil, c.currentUploadConcurrency()),
+		request:    request,
+		buildMedia: buildMedia,
+		repair:     repair,
 	})
 }
 
@@ -304,13 +308,16 @@ func (c *Client) commitUploadedVideo(file *uploadedVideo) (int, error) {
 			WithUploader(file.engine).
 			To(file.peer()).
 			RandomID(file.request.RandomID).
-			Media(file.ctx, file.media)
+			Media(file.ctx, file.buildMedia())
 	}
 	updatesResult, err := submitUploaded(c, file, true, submit)
 	if err != nil {
 		var submitted *submitError
 		if !errors.As(err, &submitted) {
 			return 0, err
+		}
+		if rpcErr, ok := tgerr.As(submitted.err); ok && rpcErr.IsCodeOneOf(400, 403) {
+			return 0, fmt.Errorf("%w：%w", ErrSendRejected, submitted.err)
 		}
 		return 0, fmt.Errorf("%w：提交频道消息失败：%w", ErrSendOutcomeUnknown, submitted.err)
 	}
@@ -332,7 +339,7 @@ func (c *Client) StageVideo(ctx context.Context, request UploadRequest, onProgre
 			return message.NewSender(file.api).
 				WithUploader(file.engine).
 				To(file.peer()).
-				UploadMedia(file.ctx, file.media)
+				UploadMedia(file.ctx, file.buildMedia())
 		}
 		// messages.uploadMedia never posts a channel message; do not serialize
 		// it behind the 1-second channel send-slot throttle.
@@ -345,8 +352,11 @@ func (c *Client) StageVideo(ctx context.Context, request UploadRequest, onProgre
 			if ctxErr := file.ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
+			if rpcErr, ok := tgerr.As(submitted.err); ok && rpcErr.IsCodeOneOf(400, 403) {
+				return fmt.Errorf("%w：%w", ErrSendRejected, submitted.err)
+			}
 			// messages.uploadMedia never creates a message: retrying is safe.
-			return fmt.Errorf("%w：Telegram 未能保存上传的视频：%w", ErrUploadData, submitted.err)
+			return fmt.Errorf("%w：Telegram 未能保存上传的文件：%w", ErrUploadData, submitted.err)
 		}
 		staged, err = stagedFromMedia(result)
 		if err != nil {
@@ -361,28 +371,43 @@ func (c *Client) StageVideo(ctx context.Context, request UploadRequest, onProgre
 }
 
 func stagedFromMedia(media tg.MessageMediaClass) (model.StagedMedia, error) {
-	documentMedia, ok := media.(*tg.MessageMediaDocument)
-	if !ok {
+	switch value := media.(type) {
+	case *tg.MessageMediaDocument:
+		document, ok := value.Document.(*tg.Document)
+		if !ok {
+			return model.StagedMedia{}, errors.New("Telegram 没有返回上传后的文件")
+		}
+		for _, attr := range document.Attributes {
+			if _, isAnimated := attr.(*tg.DocumentAttributeAnimated); isAnimated {
+				_ = diagnostics.Logf("staged_media_animated document_id=%d mime=%q size=%d", document.ID, document.MimeType, document.Size)
+				break
+			}
+		}
+		stagedAt := time.Now().UTC()
+		return model.StagedMedia{
+			Kind:          model.StagedDocument,
+			DocumentID:    document.ID,
+			AccessHash:    document.AccessHash,
+			FileReference: append([]byte(nil), document.FileReference...),
+			StagedAt:      &stagedAt,
+			PreserveVideo: true,
+		}, nil
+	case *tg.MessageMediaPhoto:
+		photo, ok := value.Photo.(*tg.Photo)
+		if !ok {
+			return model.StagedMedia{}, errors.New("Telegram 没有返回上传后的图片")
+		}
+		stagedAt := time.Now().UTC()
+		return model.StagedMedia{
+			Kind:          model.StagedPhoto,
+			PhotoID:       photo.ID,
+			AccessHash:    photo.AccessHash,
+			FileReference: append([]byte(nil), photo.FileReference...),
+			StagedAt:      &stagedAt,
+		}, nil
+	default:
 		return model.StagedMedia{}, fmt.Errorf("Telegram 返回了意外的媒体类型 %T", media)
 	}
-	document, ok := documentMedia.Document.(*tg.Document)
-	if !ok {
-		return model.StagedMedia{}, errors.New("Telegram 没有返回上传后的视频文件")
-	}
-	for _, attr := range document.Attributes {
-		if _, isAnimated := attr.(*tg.DocumentAttributeAnimated); isAnimated {
-			_ = diagnostics.Logf("staged_media_animated document_id=%d mime=%q size=%d", document.ID, document.MimeType, document.Size)
-			break
-		}
-	}
-	stagedAt := time.Now().UTC()
-	return model.StagedMedia{
-		DocumentID:    document.ID,
-		AccessHash:    document.AccessHash,
-		FileReference: append([]byte(nil), document.FileReference...),
-		StagedAt:      &stagedAt,
-		PreserveVideo: true,
-	}, nil
 }
 
 // submitError is an error returned by the final Telegram request itself
@@ -395,11 +420,11 @@ func (e *submitError) Unwrap() error { return e.err }
 // uploadedVideo is a video whose parts Telegram has confirmed. The final
 // request (sendMedia or uploadMedia) is up to the caller.
 type uploadedVideo struct {
-	ctx     context.Context
-	api     *tg.Client
-	engine  *uploader.Uploader
-	request UploadRequest
-	media   *message.VideoDocumentBuilder
+	ctx        context.Context
+	api        *tg.Client
+	engine     *uploader.Uploader
+	request    UploadRequest
+	buildMedia func() message.MediaOption
 	// repair sends parts of an earlier session again under the same file ID;
 	// nil when this attempt did not continue an earlier one.
 	repair func() error
@@ -495,14 +520,16 @@ func (c *Client) withUploadedVideo(ctx context.Context, request UploadRequest, o
 			return prepared.repair(requestCtx, prepared.path, request.File, request.OnRepair)
 		}
 	}
-	video := buildUploadedVideoMedia(prepared.inputFile, request)
+	buildMedia := func() message.MediaOption {
+		return buildUploadedMedia(prepared.inputFile, request)
+	}
 	return finish(&uploadedVideo{
-		ctx:     requestCtx,
-		api:     api,
-		engine:  newUploadEngine(uploadAPI, nil, c.currentUploadConcurrency()),
-		request: request,
-		media:   video,
-		repair:  repair,
+		ctx:        requestCtx,
+		api:        api,
+		engine:     newUploadEngine(uploadAPI, nil, c.currentUploadConcurrency()),
+		request:    request,
+		buildMedia: buildMedia,
+		repair:     repair,
 	})
 }
 
@@ -511,26 +538,29 @@ func (c *Client) transferVideoParts(requestCtx context.Context, uploadAPI *tg.Cl
 	if file == nil {
 		opened, err := os.Open(filepath.Clean(request.Path))
 		if err != nil {
-			return nil, fmt.Errorf("打开视频文件失败：%w", err)
+			return nil, fmt.Errorf("打开文件失败：%w", err)
 		}
 		defer opened.Close()
 		file = opened
 	}
 	info, err := file.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("读取视频文件失败：%w", err)
+		return nil, fmt.Errorf("读取文件失败：%w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("视频路径不是普通文件")
+		return nil, errors.New("文件路径不是普通文件")
 	}
 	if info.Size() <= 0 {
-		return nil, fmt.Errorf("%w：视频文件为空", ErrUploadData)
+		return nil, fmt.Errorf("%w：文件为空", ErrUploadData)
+	}
+	if request.MediaKind == model.MediaImage && request.ImageSendMode != model.ImageSendDocument && info.Size() > media.TelegramPhotoMaxBytes {
+		return nil, fmt.Errorf("相册图片大小 %d 字节超过 Telegram 10 MB 上限，请改用原图文件或自动压缩转换", info.Size())
 	}
 	c.mu.RLock()
 	maxUploadBytes := c.identity.MaxUploadBytes
 	c.mu.RUnlock()
 	if maxUploadBytes > 0 && info.Size() > maxUploadBytes {
-		return nil, fmt.Errorf("视频大小 %d 字节超过当前 Bot 上传上限 %d 字节", info.Size(), maxUploadBytes)
+		return nil, fmt.Errorf("文件大小 %d 字节超过当前 Bot 上传上限 %d 字节", info.Size(), maxUploadBytes)
 	}
 	request = prepareUploadRequest(request)
 	isSmall := info.Size() <= bigFileThreshold
@@ -548,22 +578,23 @@ func (c *Client) transferVideoParts(requestCtx context.Context, uploadAPI *tg.Cl
 		checkpoint = request.OnCheckpoint
 	}
 	up := &resumableUpload{
-		api:        uploadAPI,
-		file:       file,
-		name:       request.Name,
-		size:       info.Size(),
-		partSize:   uploadPartSize,
-		threads:    c.concurrency.MaxWorkers(),
-		small:      isSmall,
-		slots:      c.concurrency,
-		limiter:    c.cfg.RateLimiter,
-		progress:   progress.Chunk,
-		checkpoint: checkpoint,
+		api:         uploadAPI,
+		file:        file,
+		name:        request.Name,
+		size:        info.Size(),
+		partSize:    uploadPartSize,
+		threads:     c.concurrency.MaxWorkers(),
+		small:       isSmall,
+		slots:       c.concurrency,
+		limiter:     c.cfg.RateLimiter,
+		progress:    progress.Chunk,
+		checkpoint:  checkpoint,
+		onFloodWait: c.events.OnFloodWait,
 	}
 	inputFile, fileID, err := up.run(requestCtx, resume)
 	progress.Close()
 	if err != nil {
-		return nil, fmt.Errorf("%w：上传视频数据失败：%w", ErrUploadData, err)
+		return nil, fmt.Errorf("%w：上传文件数据失败：%w", ErrUploadData, err)
 	}
 	if err := requestCtx.Err(); err != nil {
 		return nil, err
@@ -588,20 +619,21 @@ func (c *Client) transferVideoParts(requestCtx context.Context, uploadAPI *tg.Cl
 			if readerFile == nil {
 				opened, openErr := os.Open(filepath.Clean(filePath))
 				if openErr != nil {
-					return fmt.Errorf("打开视频文件失败：%w", openErr)
+					return fmt.Errorf("打开文件失败：%w", openErr)
 				}
 				defer opened.Close()
 				readerFile = opened
 			}
 			repairUpload := &resumableUpload{
-				api:      uploadAPI,
-				file:     readerFile,
-				name:     fileName,
-				size:     fileSize,
-				partSize: uploadPartSize,
-				threads:  slots.MaxWorkers(),
-				slots:    slots,
-				limiter:  limiter,
+				api:         uploadAPI,
+				file:        readerFile,
+				name:        fileName,
+				size:        fileSize,
+				partSize:    uploadPartSize,
+				threads:     slots.MaxWorkers(),
+				slots:       slots,
+				limiter:     limiter,
+				onFloodWait: c.events.OnFloodWait,
 			}
 			return repairUpload.repair(ctx, fileID, resumedParts, onRepair)
 		}
@@ -609,7 +641,31 @@ func (c *Client) transferVideoParts(requestCtx context.Context, uploadAPI *tg.Cl
 	return prepared, nil
 }
 
-func buildUploadedVideoMedia(inputFile tg.InputFileClass, request UploadRequest) *message.VideoDocumentBuilder {
+func buildUploadedMedia(inputFile tg.InputFileClass, request UploadRequest) message.MediaOption {
+	if request.MediaKind == model.MediaImage {
+		if request.ImageSendMode == model.ImageSendDocument {
+			mime := request.ImageMetadata.MIME
+			if mime == "" {
+				mime = media.ImageMIME(request.ImageMetadata.Format)
+			}
+			if mime == "application/octet-stream" {
+				mime = media.ImageMIME(filepath.Ext(request.Name))
+			}
+			doc := message.UploadedDocument(inputFile, styling.Plain(request.Caption)).
+				Filename(request.Name).
+				MIME(mime).
+				ForceFile(true)
+			if request.ImageMetadata.Width > 0 && request.ImageMetadata.Height > 0 {
+				doc = doc.Attributes(&tg.DocumentAttributeImageSize{
+					W: request.ImageMetadata.Width,
+					H: request.ImageMetadata.Height,
+				})
+			}
+			return doc
+		}
+		return message.UploadedPhoto(inputFile, styling.Plain(request.Caption))
+	}
+
 	// Match TDLib (VideosManager.cpp) and Telegram Desktop (api_media.cpp):
 	// setting NosoundVideo(true) keeps Telegram from converting short silent
 	// MP4 clips into animated GIF documents during messages.uploadMedia, which

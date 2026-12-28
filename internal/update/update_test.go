@@ -43,9 +43,9 @@ func TestIsNewer(t *testing.T) {
 }
 
 func TestAssetNameFor(t *testing.T) {
-	if AssetNameFor("darwin", "arm64") != "TelegramVideoUploader-macos-arm64.zip" ||
-		AssetNameFor("darwin", "amd64") != "TelegramVideoUploader-macos-x86_64.zip" ||
-		AssetNameFor("windows", "amd64") != "TelegramVideoUploader-windows-amd64.exe" ||
+	if AssetNameFor("darwin", "arm64") != "TelegramUploader-macos-arm64.zip" ||
+		AssetNameFor("darwin", "amd64") != "TelegramUploader-macos-x86_64.zip" ||
+		AssetNameFor("windows", "amd64") != "TelegramUploader-windows-amd64.exe" ||
 		AssetNameFor("linux", "amd64") != "" {
 		t.Fatal("unexpected asset mapping")
 	}
@@ -73,9 +73,9 @@ func serveRelease(t *testing.T, release *fakeRelease) *httptest.Server {
 				"body":     "- 修复若干问题",
 				"html_url": server.URL + "/release-page",
 				"assets": []map[string]any{
-					{"name": "TelegramVideoUploader-windows-amd64.exe", "browser_download_url": server.URL + "/asset", "size": len(release.asset)},
+					{"name": "TelegramUploader-windows-amd64.exe", "browser_download_url": server.URL + "/asset", "size": len(release.asset)},
 					{"name": "SHA256SUMS", "browser_download_url": server.URL + "/sums", "size": len(release.sums)},
-					{"name": "TelegramVideoUploader-macos-arm64.zip", "browser_download_url": server.URL + "/other", "size": 1},
+					{"name": "TelegramUploader-macos-arm64.zip", "browser_download_url": server.URL + "/other", "size": 1},
 				},
 			})
 		case "/asset":
@@ -111,7 +111,7 @@ func newTestUpdater(t *testing.T, server *httptest.Server, current string) *Upda
 func TestCheckAndDownloadVerifiesChecksum(t *testing.T) {
 	asset := bytes.Repeat([]byte("new-version"), 4096)
 	release := &fakeRelease{tag: "v2.1.0", asset: asset}
-	release.sums = "0000  unrelated\n" + sumLine(asset, "TelegramVideoUploader-windows-amd64.exe")
+	release.sums = "0000  unrelated\n" + sumLine(asset, "TelegramUploader-windows-amd64.exe")
 	server := serveRelease(t, release)
 	updater := newTestUpdater(t, server, "2.0.0")
 
@@ -119,7 +119,7 @@ func TestCheckAndDownloadVerifiesChecksum(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !newer || found.Version != "2.1.0" || found.AssetName != "TelegramVideoUploader-windows-amd64.exe" || found.AssetSize != int64(len(asset)) {
+	if !newer || found.Version != "2.1.0" || found.AssetName != "TelegramUploader-windows-amd64.exe" || found.AssetSize != int64(len(asset)) {
 		t.Fatalf("unexpected release: newer=%v %+v", newer, found)
 	}
 
@@ -145,7 +145,7 @@ func TestCheckAndDownloadVerifiesChecksum(t *testing.T) {
 func TestDownloadRejectsChecksumMismatch(t *testing.T) {
 	asset := []byte("tampered payload")
 	release := &fakeRelease{tag: "v2.1.0", asset: asset}
-	release.sums = sumLine([]byte("the real payload"), "TelegramVideoUploader-windows-amd64.exe")
+	release.sums = sumLine([]byte("the real payload"), "TelegramUploader-windows-amd64.exe")
 	server := serveRelease(t, release)
 	updater := newTestUpdater(t, server, "2.0.0")
 	found, _, err := updater.Check(context.Background())
@@ -190,7 +190,7 @@ func TestCheckReportsMissingRelease(t *testing.T) {
 
 func TestInstallExecutableSwapsAndKeepsPrevious(t *testing.T) {
 	dir := t.TempDir()
-	exe := filepath.Join(dir, "TelegramVideoUploader.exe")
+	exe := filepath.Join(dir, "TelegramUploader.exe")
 	if err := os.WriteFile(exe, []byte("old"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -251,8 +251,8 @@ func writeZip(t *testing.T, files map[string]string) string {
 
 func makeBundle(t *testing.T, parent, marker string) (bundle, exe string) {
 	t.Helper()
-	bundle = filepath.Join(parent, "TelegramVideoUploader.app")
-	exe = filepath.Join(bundle, "Contents", "MacOS", "TelegramVideoUploader")
+	bundle = filepath.Join(parent, "TelegramUploader.app")
+	exe = filepath.Join(bundle, "Contents", "MacOS", "TelegramUploader")
 	if err := os.MkdirAll(filepath.Dir(exe), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -276,10 +276,10 @@ func TestInstallBundleReplacesWholeApplication(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := writeZip(t, map[string]string{
-		"TelegramVideoUploader.app/Contents/MacOS/TelegramVideoUploader": "new",
-		"TelegramVideoUploader.app/Contents/Info.plist":                  "<plist/>",
-		"TelegramVideoUploader.app/Contents/Resources/AppIcon.icns":      "icon",
-		"__MACOSX/TelegramVideoUploader.app/._Contents":                  "resource fork",
+		"TelegramUploader.app/Contents/MacOS/TelegramUploader": "new",
+		"TelegramUploader.app/Contents/Info.plist":             "<plist/>",
+		"TelegramUploader.app/Contents/Resources/AppIcon.icns": "icon",
+		"__MACOSX/TelegramUploader.app/._Contents":             "resource fork",
 	})
 	updater := &Updater{GOOS: "darwin", GOARCH: "arm64", Executable: func() (string, error) { return exe, nil }}
 	installed, err := updater.Install(archive)
@@ -300,7 +300,7 @@ func TestInstallBundleReplacesWholeApplication(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(bundle, "Contents", "stale-file")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("files of the old bundle must not survive in the new one")
 	}
-	if got, _ := os.ReadFile(filepath.Join(installed.PreviousPath, "Contents", "MacOS", "TelegramVideoUploader")); string(got) != "old" {
+	if got, _ := os.ReadFile(filepath.Join(installed.PreviousPath, "Contents", "MacOS", "TelegramUploader")); string(got) != "old" {
 		t.Fatal("the previous bundle was not kept for rollback")
 	}
 	leftovers, _ := filepath.Glob(filepath.Join(parent, ".tvu-update-*"))
@@ -311,13 +311,13 @@ func TestInstallBundleReplacesWholeApplication(t *testing.T) {
 
 func TestInstallBundleRejectsUnsafeArchivesAndKeepsCurrentVersion(t *testing.T) {
 	cases := map[string]map[string]string{
-		"path traversal": {"TelegramVideoUploader.app/../../evil": "x"},
+		"path traversal": {"TelegramUploader.app/../../evil": "x"},
 		"two apps": {
 			"A.app/Contents/MacOS/a": "x", "A.app/Contents/Info.plist": "x",
 			"B.app/Contents/MacOS/b": "x", "B.app/Contents/Info.plist": "x",
 		},
 		"not an app": {"readme.txt": "x"},
-		"incomplete": {"TelegramVideoUploader.app/Contents/Info.plist": "x"},
+		"incomplete": {"TelegramUploader.app/Contents/Info.plist": "x"},
 	}
 	for name, files := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -335,7 +335,7 @@ func TestInstallBundleRejectsUnsafeArchivesAndKeepsCurrentVersion(t *testing.T) 
 }
 
 func TestCanInstallExplainsUnsupportedLocations(t *testing.T) {
-	loose := filepath.Join(t.TempDir(), "tg-video-uploader")
+	loose := filepath.Join(t.TempDir(), "telegram-uploader")
 	if err := os.WriteFile(loose, []byte("x"), 0o755); err != nil {
 		t.Fatal(err)
 	}

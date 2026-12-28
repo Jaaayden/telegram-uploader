@@ -6,7 +6,7 @@
 | --- | --- |
 | `../macos/AppIcon.icns` | macOS 应用包图标（`Info.plist` 的 `CFBundleIconFile`） |
 | `../windows/icon.ico` | Windows 图标源文件 |
-| `../../cmd/tg-video-uploader/rsrc_windows_amd64.syso` | 由 `icon.ico` 生成的 Windows 资源，`go build` 会自动链接进 exe，资源管理器、窗口标题栏和任务栏都用它 |
+| `../../cmd/telegram-uploader/rsrc_windows_amd64.syso` | 由 `icon.ico` 生成的 Windows 资源，`go build` 会自动链接进 exe，资源管理器、窗口标题栏和任务栏都用它 |
 | `icon-256.png` | README 展示用 |
 
 ## 重新生成
@@ -17,7 +17,7 @@
 mkdir -p /tmp/AppIcon.iconset
 ICONSET_DIR=/tmp/AppIcon.iconset go run packaging/icon/gen.go
 iconutil -c icns /tmp/AppIcon.iconset -o packaging/macos/AppIcon.icns
-go run github.com/akavel/rsrc@v0.10.2 -arch amd64 -ico packaging/windows/icon.ico -o cmd/tg-video-uploader/rsrc_windows_amd64.syso
+go run github.com/akavel/rsrc@v0.10.2 -arch amd64 -ico packaging/windows/icon.ico -o cmd/telegram-uploader/rsrc_windows_amd64.syso
 ```
 
 `gen.go` 用到的 SVG 光栅化库（`github.com/srwiley/oksvg`、`github.com/srwiley/rasterx`）不是应用本身的依赖。运行前先 `go get` 这两个包，生成完用 `git checkout go.mod go.sum` 还原，不要把它们提交进去。

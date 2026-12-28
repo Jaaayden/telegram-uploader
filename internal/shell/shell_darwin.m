@@ -49,6 +49,7 @@ static BOOL gForceClose;
 static BOOL gPageLoaded;
 static BOOL gBackground;
 static NSStatusItem *gStatusItem;
+static NSString *gInitialHTML;
 
 // Bring the window back from the background (or just to the front).
 static void tvuShowWindow(void) {
@@ -170,6 +171,13 @@ static void tvuRequestQuit(void) {
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     gPageLoaded = YES;
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    if (gInitialHTML != nil) {
+        gPageLoaded = NO;
+        [webView loadHTMLString:gInitialHTML baseURL:nil];
+    }
 }
 
 @end
@@ -314,7 +322,8 @@ void tvuRun(const char *title, int width, int height, int minWidth, int minHeigh
         // dark mode.
         [gWebView setValue:@NO forKey:@"drawsBackground"];
         gWindow.contentView = gWebView;
-        [gWebView loadHTMLString:[NSString stringWithUTF8String:html] baseURL:nil];
+        gInitialHTML = [NSString stringWithUTF8String:html];
+        [gWebView loadHTMLString:gInitialHTML baseURL:nil];
 
         [gWindow makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
@@ -330,6 +339,7 @@ void tvuRun(const char *title, int width, int height, int minWidth, int minHeigh
         }
         gWebView = nil;
         gWindow = nil;
+        gInitialHTML = nil;
     }
 }
 
@@ -432,7 +442,7 @@ char *tvuPickFiles(const char *title) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         // The replacement needs the UniformTypeIdentifiers framework; the
         // extension list is all this chooser needs.
-        panel.allowedFileTypes = @[ @"mp4" ];
+        panel.allowedFileTypes = @[ @"mp4", @"jpg", @"jpeg", @"png", @"webp", @"gif", @"bmp", @"tif", @"tiff", @"heic", @"heif" ];
 #pragma clang diagnostic pop
         if ([panel runModal] == NSModalResponseOK) {
             NSString *json = tvuPathsJSON(panel.URLs);

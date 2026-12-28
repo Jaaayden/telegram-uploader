@@ -13,21 +13,27 @@ import (
 )
 
 type preuploadHandle struct {
-	controller   *Controller
-	jobID        string
-	size         int64
-	modTime      time.Time
-	channelID    int64
-	began        time.Time
-	finished     time.Time
-	resumedBytes int64
-	cancel       context.CancelFunc
-	done         chan struct{}
+	controller    *Controller
+	id            uint64
+	jobID         string
+	size          int64
+	modTime       time.Time
+	channelID     int64
+	mediaKind     model.MediaKind
+	imageSendMode model.ImageSendMode
+	began         time.Time
+	finished      time.Time
+	resumedBytes  int64
+	cancel        context.CancelFunc
+	done          chan struct{}
 
-	prepared *tgtransport.PreparedUpload
-	err      error
-	metadata model.VideoMetadata
-	resume   tgtransport.ResumeToken
+	prepared   *tgtransport.PreparedUpload
+	err        error
+	metadata   model.VideoMetadata
+	imageMeta  model.ImageMetadata
+	uploadName string
+	uploadSize int64
+	resume     tgtransport.ResumeToken
 
 	progMu       sync.Mutex
 	onProgress   func(model.Progress)
@@ -43,7 +49,9 @@ func (h *preuploadHandle) matches(job model.Job, channel model.Channel) bool {
 		h.jobID == job.ID &&
 		h.size == job.Size &&
 		h.modTime.Equal(job.ModTime) &&
-		h.channelID == channel.ID
+		h.channelID == channel.ID &&
+		h.mediaKind == job.EffectiveMediaKind() &&
+		h.imageSendMode == job.EffectiveImageSendMode()
 }
 
 func (h *preuploadHandle) reportProgress(p model.Progress) {
@@ -101,65 +109,123 @@ func (h *preuploadHandle) abort() {
 		return
 	}
 	h.cancel()
-	h.controller.clearLookaheadCancel(h.cancel)
+	h.controller.detachLookahead(h.id)
 	<-h.done
 }
 
-func (c *Controller) clearLookaheadCancel(cancel context.CancelFunc) {
-	// Cancel funcs cannot be compared directly; clear unconditionally when
-	// exiting lookahead. Callers ensure at most one lookahead runs at a time.
-	_ = cancel
+func (c *Controller) registerLookahead(jobID string, cancel context.CancelFunc) uint64 {
 	c.mu.Lock()
-	c.lookaheadCancel = nil
+	defer c.mu.Unlock()
+	c.lookaheadSeq++
+	id := c.lookaheadSeq
+	if c.lookaheads == nil {
+		c.lookaheads = make(map[uint64]lookaheadEntry)
+	}
+	c.lookaheads[id] = lookaheadEntry{jobID: jobID, cancel: cancel}
+	return id
+}
+
+func (c *Controller) detachLookahead(id uint64) {
+	c.mu.Lock()
+	delete(c.lookaheads, id)
 	c.mu.Unlock()
+}
+
+func (c *Controller) takeAllLookaheadCancelsLocked() []context.CancelFunc {
+	if len(c.lookaheads) == 0 {
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(c.lookaheads))
+	for _, entry := range c.lookaheads {
+		if entry.cancel != nil {
+			cancels = append(cancels, entry.cancel)
+		}
+	}
+	return cancels
+}
+
+func (c *Controller) cancelLookaheadForJobs(ids map[string]struct{}) {
+	if len(ids) == 0 {
+		return
+	}
+	c.mu.Lock()
+	var cancels []context.CancelFunc
+	for id, entry := range c.lookaheads {
+		if _, match := ids[entry.jobID]; match {
+			if entry.cancel != nil {
+				cancels = append(cancels, entry.cancel)
+			}
+			delete(c.lookaheads, id)
+		}
+	}
+	c.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
 func (c *Controller) startLookahead(parentCtx context.Context, job model.Job, channel model.Channel, preGateway tgtransport.PreuploadGateway) *preuploadHandle {
 	ctx, cancel := context.WithCancel(parentCtx)
 	resume := resumeToken(&job)
-	if !resume.Usable(job.Size) {
+	if (job.EffectiveMediaKind() == model.MediaImage && job.EffectiveImageSendMode() == model.ImageSendPhoto) || !resume.Usable(job.Size) {
 		resume = tgtransport.ResumeToken{}
 	}
+	lookaheadID := c.registerLookahead(job.ID, cancel)
 	h := &preuploadHandle{
-		controller:   c,
-		jobID:        job.ID,
-		size:         job.Size,
-		modTime:      job.ModTime,
-		channelID:    channel.ID,
-		began:        time.Now(),
-		resumedBytes: resume.ResumedBytes(),
-		resume:       resume,
-		cancel:       cancel,
-		done:         make(chan struct{}),
+		controller:    c,
+		id:            lookaheadID,
+		jobID:         job.ID,
+		size:          job.Size,
+		modTime:       job.ModTime,
+		channelID:     channel.ID,
+		mediaKind:     job.EffectiveMediaKind(),
+		imageSendMode: job.EffectiveImageSendMode(),
+		began:         time.Now(),
+		resumedBytes:  resume.ResumedBytes(),
+		resume:        resume,
+		cancel:        cancel,
+		done:          make(chan struct{}),
 	}
-	c.setLookaheadCancel(cancel)
 	_ = diagnostics.Logf("lookahead_start id=%s name=%q size=%d", job.ID, job.Name, job.Size)
 
 	go func() {
 		defer close(h.done)
-		defer c.clearLookaheadCancel(cancel)
+		defer c.detachLookahead(lookaheadID)
 
-		file, metadata, err := openVerifiedJob(job)
+		input, err := openVerifiedJob(ctx, job)
 		if err != nil {
 			h.err = err
 			h.finished = time.Now()
 			return
 		}
-		defer func() { _ = file.Close() }()
+		defer input.cleanup()
 
-		h.metadata = metadata
+		h.metadata = input.metadata
+		h.imageMeta = input.imageMeta
+		h.uploadName = input.uploadName
+		h.uploadSize = input.uploadSize
+
+		effectiveResume := resume
+		if input.uploadSize != job.Size {
+			effectiveResume = tgtransport.ResumeToken{}
+		}
 
 		request := tgtransport.UploadRequest{
-			Channel:      channel,
-			Path:         job.Path,
-			File:         file,
-			Name:         job.Name,
-			RandomID:     job.RandomID,
-			Metadata:     metadata,
-			Resume:       resume,
-			OnCheckpoint: h.reportCheckpoint,
+			Channel:       channel,
+			Path:          job.Path,
+			File:          input.file,
+			Name:          input.uploadName,
+			RandomID:      job.RandomID,
+			Metadata:      input.metadata,
+			MediaKind:     job.EffectiveMediaKind(),
+			ImageSendMode: job.EffectiveImageSendMode(),
+			ImageMetadata: input.imageMeta,
+			Resume:        effectiveResume,
+			OnCheckpoint:  h.reportCheckpoint,
 		}
-		prepared, err := preGateway.PreuploadVideo(ctx, request, h.reportProgress)
+		prepared, err := preGateway.PreuploadVideo(ctx, request, func(p model.Progress) {
+			h.reportProgress(scaleProgressToJob(p, input.uploadSize, job.Size))
+		})
 		h.prepared = prepared
 		h.err = err
 		h.finished = time.Now()
@@ -202,9 +268,9 @@ func (c *Controller) peekNextSingle(currentID string) (model.Job, model.Channel,
 }
 
 // commitLookaheadJob adopts a running or completed lookahead pre-upload for job
-// and submits it in order. Returns (messageID, effectiveElapsed, used, err):
-// when used is false, no message was submitted and the caller should fall back
-// to uploadJobWithRetry.
+// and submits it in order. Returns (messageID, uploadSize, effectiveElapsed, used, err):
+// when used is false and err is nil, no message was submitted and the caller
+// should fall back to uploadJobWithRetry.
 func (c *Controller) commitLookaheadJob(
 	ctx context.Context,
 	job model.Job,
@@ -213,37 +279,46 @@ func (c *Controller) commitLookaheadJob(
 	h *preuploadHandle,
 	preGateway tgtransport.PreuploadGateway,
 	onBeforeSend func(),
-) (int, time.Duration, bool, error) {
+) (int, int64, time.Duration, bool, error) {
+	// Once detached from c.lookaheads, soft Pause() will no longer interrupt
+	// this transfer; it is now governed by activeCancel like any active job.
+	adopted := false
+	defer func() {
+		if !adopted {
+			h.abort()
+		}
+	}()
+
 	if err := ctx.Err(); err != nil {
-		return 0, 0, false, err
+		return 0, 0, 0, false, err
 	}
 	if c.queuePaused() {
-		return 0, 0, false, errQueuePaused
+		return 0, 0, 0, false, errQueuePaused
 	}
 
 	now := time.Now()
 	c.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
-		return 0, 0, false, err
+		return 0, 0, 0, false, err
 	}
 	if c.paused || c.pauseRequested {
 		c.mu.Unlock()
-		return 0, 0, false, errQueuePaused
+		return 0, 0, 0, false, errQueuePaused
 	}
 	currentIndex := findJobIndexLocked(c.jobs, job.ID)
 	if currentIndex < 0 {
 		c.mu.Unlock()
-		return 0, 0, false, errQueueJobNotRunnable
+		return 0, 0, 0, false, errQueueJobNotRunnable
 	}
 	current := &c.jobs[currentIndex]
 	if current.State != model.JobQueued && current.State != model.JobInterrupted {
 		if current.State == model.JobCancelled {
 			c.mu.Unlock()
-			return 0, 0, false, errQueueJobCancelled
+			return 0, 0, 0, false, errQueueJobCancelled
 		}
 		c.mu.Unlock()
-		return 0, 0, false, errQueueJobNotRunnable
+		return 0, 0, 0, false, errQueueJobNotRunnable
 	}
 	current.State = model.JobUploading
 	current.Uploaded = h.resumedBytes
@@ -257,12 +332,15 @@ func (c *Controller) commitLookaheadJob(
 	attemptID := c.attemptRevision
 	c.activeAttempt = attemptID
 	c.retryWaitActive = false
+	delete(c.lookaheads, h.id)
 	c.queueRevision++
 	c.notifyLocked()
 	c.mu.Unlock()
+	adopted = true
 
 	if err := c.persist(); err != nil {
-		return 0, 0, true, fmt.Errorf("%w：保存上传状态失败：%v", errQueuePersistenceLost, err)
+		h.abort()
+		return 0, 0, 0, true, fmt.Errorf("%w：保存上传状态失败：%v", errQueuePersistenceLost, err)
 	}
 
 	h.adoptCheckpoint(func(token tgtransport.ResumeToken) {
@@ -279,20 +357,18 @@ func (c *Controller) commitLookaheadJob(
 	case <-ctx.Done():
 		h.cancel()
 		<-h.done
-		return 0, time.Since(h.began), true, ctx.Err()
+		return 0, 0, time.Since(h.began), true, ctx.Err()
 	}
 
-	if h.err != nil || h.prepared == nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return 0, time.Since(h.began), true, ctx.Err()
-		}
-		// Pre-upload failed before submission; restore queued state cleanly and
-		// let the normal retry loop handle it.
+	revertToQueued := func() error {
 		c.mu.Lock()
-		if idx := findJobIndexLocked(c.jobs, job.ID); idx >= 0 && c.jobs[idx].State == model.JobUploading {
+		if idx := findJobIndexLocked(c.jobs, job.ID); idx >= 0 && (c.jobs[idx].State == model.JobUploading || c.jobs[idx].State == model.JobSending) {
 			c.jobs[idx].State = model.JobQueued
 			c.jobs[idx].BytesPerSecond = 0
 			c.jobs[idx].Note = ""
+			if tok := resumeToken(&c.jobs[idx]); !tok.Usable(c.jobs[idx].Size) {
+				c.jobs[idx].Uploaded = 0
+			}
 			c.queueRevision++
 			c.notifyLocked()
 		}
@@ -300,7 +376,22 @@ func (c *Controller) commitLookaheadJob(
 			c.activeAttempt = 0
 		}
 		c.mu.Unlock()
-		return 0, 0, false, nil
+		if persistErr := c.persist(); persistErr != nil {
+			return fmt.Errorf("%w：保存回退状态失败：%v", errQueuePersistenceLost, persistErr)
+		}
+		return nil
+	}
+
+	if h.err != nil || h.prepared == nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return 0, 0, time.Since(h.began), true, ctx.Err()
+		}
+		// Pre-upload failed before submission; restore queued state cleanly and
+		// let the normal retry loop handle it.
+		if err := revertToQueued(); err != nil {
+			return 0, 0, time.Since(h.began), true, err
+		}
+		return 0, 0, 0, false, nil
 	}
 
 	// Re-read the latest job snapshot so caption edits made while the previous
@@ -309,29 +400,43 @@ func (c *Controller) commitLookaheadJob(
 	idx := findJobIndexLocked(c.jobs, job.ID)
 	if idx < 0 {
 		c.mu.Unlock()
-		return 0, time.Since(h.began), true, errQueueJobNotRunnable
+		return 0, 0, time.Since(h.began), true, errQueueJobNotRunnable
 	}
 	latestJob := c.jobs[idx]
 	latestJob.Metadata = h.metadata
 	c.jobs[idx].Metadata = h.metadata
+	if h.imageMeta.Format != "" {
+		latestJob.ImageMetadata = h.imageMeta
+	}
 	c.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
-		return 0, time.Since(h.began), true, err
+		return 0, 0, time.Since(h.began), true, err
 	}
 	if c.queuePaused() {
-		return 0, time.Since(h.began), true, errQueuePaused
+		return 0, 0, time.Since(h.began), true, errQueuePaused
 	}
 
 	commitBegan := time.Now()
+	uploadName := h.uploadName
+	if uploadName == "" {
+		uploadName = latestJob.Name
+	}
+	uploadSize := h.uploadSize
+	if uploadSize <= 0 {
+		uploadSize = latestJob.Size
+	}
 	request := tgtransport.UploadRequest{
-		Channel:  channel,
-		Path:     latestJob.Path,
-		Name:     latestJob.Name,
-		Caption:  effectiveSingleCaption(latestJob),
-		RandomID: latestJob.RandomID,
-		Metadata: h.metadata,
-		Resume:   h.resume,
+		Channel:       channel,
+		Path:          latestJob.Path,
+		Name:          uploadName,
+		Caption:       effectiveSingleCaption(latestJob),
+		RandomID:      latestJob.RandomID,
+		Metadata:      h.metadata,
+		MediaKind:     latestJob.EffectiveMediaKind(),
+		ImageSendMode: latestJob.EffectiveImageSendMode(),
+		ImageMetadata: h.imageMeta,
+		Resume:        h.resume,
 		OnCheckpoint: func(token tgtransport.ResumeToken) {
 			c.applyCheckpoint(job.ID, attemptID, token)
 		},
@@ -356,24 +461,16 @@ func (c *Controller) commitLookaheadJob(
 	}
 	totalElapsed := transferElapsed + commitElapsed
 	if err == nil {
-		return messageID, totalElapsed, true, nil
+		return messageID, uploadSize, totalElapsed, true, nil
 	}
 	// If submission failed cleanly before any message was created (e.g. missing
-	// parts or persistence/cancellation), let the normal path handle errors.
+	// parts after BeforeSend moved the job to JobSending), persist the rollback
+	// to JobQueued and let the normal retry path re-upload cleanly.
 	if errors.Is(err, tgtransport.ErrUploadData) && ctx.Err() == nil && !c.queuePaused() {
-		c.mu.Lock()
-		if cur := findJobIndexLocked(c.jobs, job.ID); cur >= 0 && c.jobs[cur].State == model.JobUploading {
-			c.jobs[cur].State = model.JobQueued
-			c.jobs[cur].BytesPerSecond = 0
-			c.jobs[cur].Note = ""
-			c.queueRevision++
-			c.notifyLocked()
+		if revErr := revertToQueued(); revErr != nil {
+			return 0, uploadSize, totalElapsed, true, revErr
 		}
-		if c.activeID == job.ID && c.activeAttempt == attemptID {
-			c.activeAttempt = 0
-		}
-		c.mu.Unlock()
-		return 0, 0, false, nil
+		return 0, 0, 0, false, nil
 	}
-	return 0, totalElapsed, true, err
+	return 0, uploadSize, totalElapsed, true, err
 }

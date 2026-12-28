@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Telegram 视频顺序上传器</title>
+<title>Telegram Uploader</title>
 <link rel="stylesheet" href="app.css">
 <script>
 // Reports script errors to the application log. It is a separate, tiny script
@@ -42,7 +42,7 @@ window.addEventListener('error', function (event) {
           </form>
           <div class="menu-sep"></div>
           <div id="limitPresets" class="menu"></div>
-          <p class="hint">立即生效，包括正在上传的视频。</p>
+          <p class="hint">立即生效，包括正在上传的文件。</p>
         </div>
       </div>
       <button id="updateBadge" class="chip accent" type="button" hidden></button>
@@ -71,14 +71,14 @@ window.addEventListener('error', function (event) {
           <div id="cleanMenu" class="popover menu right" hidden></div>
         </div>
         <div class="popover-anchor">
-          <button id="addBtn" class="btn primary" type="button" title="也可以把视频或文件夹直接拖进窗口">
+          <button id="addBtn" class="btn primary" type="button" title="也可以把视频、图片或文件夹直接拖进窗口">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M9 4h2v5h5v2h-5v5H9v-5H4V9h5V4Z"/></svg>
-            <span id="addBtnText">添加视频</span>
+            <span id="addBtnText">添加文件</span>
           </button>
           <div id="addMenu" class="popover menu right" hidden>
-            <button class="menu-item" type="button" data-act="add-files">选择视频文件…</button>
+            <button class="menu-item" type="button" data-act="add-files">选择视频或图片…</button>
             <button class="menu-item" type="button" data-act="add-folder">选择文件夹…</button>
-            <p class="hint">也可以把视频或文件夹直接拖进窗口。</p>
+            <p class="hint">也可以把视频、图片或文件夹直接拖进窗口。</p>
           </div>
         </div>
       </div>
@@ -88,6 +88,10 @@ window.addEventListener('error', function (event) {
       <span id="selectionText"></span>
       <div class="selection-actions">
         <button class="btn small" data-act="edit-captions" type="button">编辑 Caption</button>
+        <div class="selection-group" role="group" aria-label="合并分组">
+          <button class="btn small" data-act="group-selected" type="button" title="将所选文件合并为一条媒体组消息（2–10 项）">合并为一组</button>
+          <button class="btn small" data-act="ungroup-selected" type="button" title="拆分为单独发送">拆分为单发</button>
+        </div>
         <div class="selection-group" role="group" aria-label="调整顺序">
           <button class="btn small" data-act="move-up" type="button" title="上移 (Alt+↑)">上移</button>
           <button class="btn small" data-act="move-down" type="button" title="下移 (Alt+↓)">下移</button>
@@ -236,7 +240,7 @@ window.addEventListener('error', function (event) {
 </aside>
 <div id="scrim" class="scrim" hidden></div>
 
-<div id="dropHint" class="drop-hint" hidden><div><b>松开以添加到队列</b><span>支持 MP4 文件和文件夹（文件夹只取顶层的 MP4）</span></div></div>
+<div id="dropHint" class="drop-hint" hidden><div><b>松开以添加到队列</b><span>支持 MP4 视频、常见图片（JPG/PNG/WebP/GIF/BMP/HEIC 等）和文件夹</span></div></div>
 <div id="modalRoot"></div>
 <div id="toasts" class="toasts" aria-live="polite"></div>
 <script src="app.js"></script>

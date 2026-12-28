@@ -23,7 +23,11 @@ const (
 	// ServiceName is the default namespace used in the operating system
 	// keyring.  A service namespace can be supplied to NewStore when tests or
 	// an embedding application need isolation.
-	ServiceName = "telegram-video-uploader"
+	ServiceName = "telegram-uploader"
+
+	// LegacyServiceName is the previous keyring namespace kept for automatic
+	// one-time credential migration.
+	LegacyServiceName = "telegram-video-uploader"
 
 	botTokenKey      = "bot_token"
 	apiHashKey       = "api_hash"
@@ -168,6 +172,52 @@ func (s *Store) GetProxyPassword() (string, error) {
 // keyring.
 func (s *Store) DeleteProxyPassword() error {
 	return s.deleteSecret(proxyPasswordKey)
+}
+
+// MigrateLegacy copies credentials from LegacyServiceName into ServiceName
+// for any key that does not already exist under ServiceName. Legacy entries
+// are left untouched as a rollback backup. It only runs for the default
+// ServiceName so isolated test stores never touch real keyring data.
+func (s *Store) MigrateLegacy() (bool, error) {
+	if s.serviceName() != ServiceName {
+		return false, nil
+	}
+	return s.migrateFromService(LegacyServiceName)
+}
+
+func (s *Store) migrateFromService(legacyService string) (bool, error) {
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	if legacyService == "" || legacyService == s.serviceName() {
+		return false, nil
+	}
+	keys := []string{sessionKeyKey, botTokenKey, apiHashKey, proxyPasswordKey}
+	migrated := false
+	var errs []error
+	for _, key := range keys {
+		_, err := keyring.Get(s.serviceName(), key)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, keyring.ErrNotFound) {
+			errs = append(errs, wrapKeyringError("get", key, err))
+			continue
+		}
+		legacyVal, legErr := keyring.Get(legacyService, key)
+		if errors.Is(legErr, keyring.ErrNotFound) {
+			continue
+		}
+		if legErr != nil {
+			errs = append(errs, wrapKeyringError("get legacy", key, legErr))
+			continue
+		}
+		if setErr := keyring.Set(s.serviceName(), key, legacyVal); setErr != nil {
+			errs = append(errs, wrapKeyringError("set", key, setErr))
+			continue
+		}
+		migrated = true
+	}
+	return migrated, errors.Join(errs...)
 }
 
 // DeleteAll removes every secret stored under this application's service

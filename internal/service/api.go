@@ -103,11 +103,40 @@ func (s *Service) Handle(method string, params json.RawMessage) (any, error) {
 			Indexes           []int  `json:"indexes"`
 			ReplaceDuplicates bool   `json:"replaceDuplicates"`
 			Merge             bool   `json:"merge"`
+			MergeSize         int    `json:"mergeSize"`
+			ImageMode         string `json:"imageMode"`
+			RestrictedAction  string `json:"restrictedAction"`
 		}](params)
 		if err != nil {
 			return nil, err
 		}
-		return message(s.AddCandidates(input.Token, input.Indexes, input.ReplaceDuplicates, input.Merge))
+		return message(s.AddCandidates(input.Token, input.Indexes, input.ReplaceDuplicates, input.Merge, input.MergeSize, input.ImageMode, input.RestrictedAction))
+	case "groupJobs":
+		input, err := decode[struct {
+			IDs []string `json:"ids"`
+		}](params)
+		if err != nil {
+			return nil, err
+		}
+		return message(s.GroupJobs(input.IDs))
+	case "ungroupJobs":
+		input, err := decode[struct {
+			IDs []string `json:"ids"`
+		}](params)
+		if err != nil {
+			return nil, err
+		}
+		return message(s.UngroupJobs(input.IDs))
+	case "getThumbnails":
+		input, err := decode[struct {
+			JobIDs      []string `json:"jobIds"`
+			ScanToken   string   `json:"scanToken"`
+			ScanIndexes []int    `json:"scanIndexes"`
+		}](params)
+		if err != nil {
+			return nil, err
+		}
+		return s.GetThumbnails(input.JobIDs, input.ScanToken, input.ScanIndexes), nil
 	case "discardScan":
 		input, err := decode[struct {
 			Token string `json:"token"`

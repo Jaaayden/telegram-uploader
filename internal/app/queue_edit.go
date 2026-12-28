@@ -67,18 +67,31 @@ type AddResult struct {
 // new group is appended after the existing queue. Positions are rebuilt for
 // the complete queue after every successful append.
 func (c *Controller) AddJobs(candidates []model.Job) (int, error) {
-	result, err := c.addJobs(candidates, false)
+	result, err := c.addJobs(candidates, false, model.MaxAlbumSize)
 	return result.Added, err
 }
 
-// AddMergedJobs appends candidates like AddJobs, grouping newly queued videos
+// AddMergedJobs appends candidates like AddJobs, grouping newly queued media
 // into consecutive albums of up to model.MaxAlbumSize (10) items. Oversize
-// videos and a single remaining trailing video stay ungrouped.
+// items and a single remaining trailing item stay ungrouped.
 func (c *Controller) AddMergedJobs(candidates []model.Job) (AddResult, error) {
-	return c.addJobs(candidates, true)
+	return c.addJobs(candidates, true, model.MaxAlbumSize)
 }
 
-func (c *Controller) addJobs(candidates []model.Job, merge bool) (AddResult, error) {
+// AddMergedJobsWithSize appends candidates like AddMergedJobs, chunking each
+// compatible album-class run (visual vs document) to at most groupSize items
+// (clamped to 2..model.MaxAlbumSize).
+func (c *Controller) AddMergedJobsWithSize(candidates []model.Job, groupSize int) (AddResult, error) {
+	if groupSize < 2 {
+		groupSize = 2
+	}
+	if groupSize > model.MaxAlbumSize {
+		groupSize = model.MaxAlbumSize
+	}
+	return c.addJobs(candidates, true, groupSize)
+}
+
+func (c *Controller) addJobs(candidates []model.Job, merge bool, groupSize int) (AddResult, error) {
 	if len(candidates) == 0 {
 		return AddResult{}, nil
 	}
@@ -115,7 +128,30 @@ func (c *Controller) addJobs(candidates []model.Job, merge bool) (AddResult, err
 			}
 		}
 		var result AddResult
-		var queuedIndices []int
+		var run []int
+		currentClass := ""
+		flushRun := func() error {
+			for start := 0; start < len(run); start += groupSize {
+				end := min(start+groupSize, len(run))
+				chunk := run[start:end]
+				if len(chunk) < 2 {
+					nextJobs[chunk[0]].GroupID = ""
+					result.Singles++
+					continue
+				}
+				groupID, err := newGroupID(existingGroups)
+				if err != nil {
+					return err
+				}
+				existingGroups[groupID] = struct{}{}
+				for _, idx := range chunk {
+					nextJobs[idx].GroupID = groupID
+				}
+				result.Groups++
+			}
+			run = run[:0]
+			return nil
+		}
 		for _, candidate := range candidates {
 			if strings.TrimSpace(candidate.Path) == "" {
 				return AddResult{}, errors.New("追加任务失败：文件路径不能为空")
@@ -148,9 +184,25 @@ func (c *Controller) addJobs(candidates []model.Job, merge bool) (AddResult, err
 			if merge {
 				candidate.GroupID = ""
 				candidate.Staged = nil
-			}
-			if candidate.State == model.JobQueued {
-				queuedIndices = append(queuedIndices, len(nextJobs))
+				if candidate.State != model.JobQueued {
+					// Break the current album run at oversize items so no
+					// newly created group ever spans across non-grouped rows.
+					if len(run) > 0 {
+						if err := flushRun(); err != nil {
+							return AddResult{}, err
+						}
+					}
+					currentClass = ""
+				} else {
+					class := candidate.AlbumClass()
+					if len(run) > 0 && class != currentClass {
+						if err := flushRun(); err != nil {
+							return AddResult{}, err
+						}
+					}
+					currentClass = class
+					run = append(run, len(nextJobs))
+				}
 			}
 			nextJobs = append(nextJobs, candidate)
 			paths[key] = struct{}{}
@@ -161,24 +213,12 @@ func (c *Controller) addJobs(candidates []model.Job, merge bool) (AddResult, err
 		if result.Added == 0 {
 			return AddResult{}, nil
 		}
-		if merge {
-			for start := 0; start < len(queuedIndices); start += model.MaxAlbumSize {
-				end := min(start+model.MaxAlbumSize, len(queuedIndices))
-				chunk := queuedIndices[start:end]
-				if len(chunk) < 2 {
-					nextJobs[chunk[0]].GroupID = ""
-					result.Singles++
-					continue
-				}
-				groupID, err := newGroupID(existingGroups)
-				if err != nil {
-					return AddResult{}, err
-				}
-				existingGroups[groupID] = struct{}{}
-				for _, idx := range chunk {
-					nextJobs[idx].GroupID = groupID
-				}
-				result.Groups++
+		if merge && len(run) > 0 {
+			if groupSize < 2 || groupSize > model.MaxAlbumSize {
+				groupSize = model.MaxAlbumSize
+			}
+			if err := flushRun(); err != nil {
+				return AddResult{}, err
 			}
 		}
 		reindexJobs(nextJobs)
@@ -204,6 +244,322 @@ func newGroupID(existing map[string]struct{}) (string, error) {
 		id := "grp-" + hex.EncodeToString(raw[:])
 		if _, exists := existing[id]; !exists {
 			return id, nil
+		}
+	}
+}
+
+func isGroupableState(state model.JobState) bool {
+	return state == model.JobQueued || state == model.JobInterrupted
+}
+
+func cleanupSingleMemberEditableGroups(jobs []model.Job, protected map[string]struct{}) {
+	counts := make(map[string]int)
+	for i := range jobs {
+		if jobs[i].GroupID != "" {
+			counts[jobs[i].GroupID]++
+		}
+	}
+	for i := range jobs {
+		g := jobs[i].GroupID
+		if g == "" || counts[g] >= 2 {
+			continue
+		}
+		if _, isProtected := protected[jobs[i].ID]; isProtected || isPinnedState(jobs[i].State) {
+			continue
+		}
+		jobs[i].GroupID = ""
+		if jobs[i].Staged != nil {
+			jobs[i].Staged = nil
+			jobs[i].Uploaded = 0
+		}
+	}
+}
+
+// compactGroupsContiguous keeps every non-pinned multi-member group contiguous
+// at its earliest member slot so re-grouping part of an existing group never
+// splits the remaining siblings apart.
+func compactGroupsContiguous(jobs []model.Job, pinnedGroups map[string]bool) {
+	if len(jobs) < 2 {
+		return
+	}
+	var movableIndices []int
+	var movable []model.Job
+	for i, job := range jobs {
+		if isPinnedState(job.State) || (job.GroupID != "" && pinnedGroups[job.GroupID]) {
+			continue
+		}
+		movableIndices = append(movableIndices, i)
+		movable = append(movable, job)
+	}
+	if len(movable) < 2 {
+		return
+	}
+	emitted := make(map[string]bool)
+	var units []reorderUnit
+	for i, job := range movable {
+		if job.GroupID == "" {
+			units = append(units, reorderUnit{jobs: []model.Job{job}})
+			continue
+		}
+		if emitted[job.GroupID] {
+			continue
+		}
+		emitted[job.GroupID] = true
+		var members []model.Job
+		for j := i; j < len(movable); j++ {
+			if movable[j].GroupID == job.GroupID {
+				members = append(members, movable[j])
+			}
+		}
+		units = append(units, reorderUnit{groupID: job.GroupID, jobs: members})
+	}
+	if placed, ok := placeUnitsWithoutSplitting(movableIndices, units); ok {
+		for i, job := range placed {
+			jobs[movableIndices[i]] = job
+		}
+		return
+	}
+	// Fallback when pinned rows leave no contiguous span large enough for a group.
+	pos := 0
+	for _, u := range units {
+		for _, job := range u.jobs {
+			jobs[movableIndices[pos]] = job
+			pos++
+		}
+	}
+}
+
+// GroupJobs merges 2..MaxAlbumSize queued/interrupted jobs into one Telegram
+// media group placed contiguously at the earliest selected position. Visual
+// items (photos/videos) and original document files cannot share one group.
+func (c *Controller) GroupJobs(ids []string) (int, error) {
+	requested := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			requested[id] = struct{}{}
+		}
+	}
+	if len(requested) < 2 {
+		return 0, errors.New("请至少选择 2 个待上传或已中断的文件再合并")
+	}
+	if len(requested) > model.MaxAlbumSize {
+		return 0, fmt.Errorf("单组合并最多支持 %d 个文件（当前选中 %d 个）", model.MaxAlbumSize, len(requested))
+	}
+	if !c.opMu.TryLock() {
+		return 0, errors.New("扫描或移动操作正在进行，请稍后重试")
+	}
+	defer c.opMu.Unlock()
+
+	for {
+		c.mu.RLock()
+		current := cloneJobsForPersistence(c.jobs)
+		revision := c.queueRevision
+		channel := c.channel
+		paused := c.paused
+		folder := c.folder
+		activeSet := c.activeIDSetLocked()
+		pendingRemoval := make(map[string]struct{}, len(c.pendingRemoval))
+		for id := range c.pendingRemoval {
+			pendingRemoval[id] = struct{}{}
+		}
+		c.mu.RUnlock()
+
+		protected := make(map[string]struct{}, len(activeSet)+len(pendingRemoval))
+		for id := range activeSet {
+			protected[id] = struct{}{}
+		}
+		for id := range pendingRemoval {
+			protected[id] = struct{}{}
+		}
+
+		pinnedGroups := make(map[string]bool)
+		existingGroups := make(map[string]struct{})
+		for _, job := range current {
+			if job.GroupID == "" {
+				continue
+			}
+			existingGroups[job.GroupID] = struct{}{}
+			_, isActive := activeSet[job.ID]
+			_, isPending := pendingRemoval[job.ID]
+			if isActive || isPending || isPinnedState(job.State) || !isCaptionEditableState(job.State) {
+				pinnedGroups[job.GroupID] = true
+			}
+		}
+
+		var selected []model.Job
+		selectedSet := make(map[string]struct{})
+		firstIdx := -1
+		albumClass := ""
+		for i, job := range current {
+			if _, ok := requested[job.ID]; !ok {
+				continue
+			}
+			_, isActive := activeSet[job.ID]
+			_, isPending := pendingRemoval[job.ID]
+			if isActive || isPending || isPinnedState(job.State) || job.State == model.JobOversize {
+				return 0, errors.New("所选条目中有正在处理、待确认、已完成或超限的文件，不能合并")
+			}
+			if !isGroupableState(job.State) {
+				return 0, errors.New("只有待上传或已中断的文件可以合并为一组（请先重置失败、已取消或已跳过的条目）")
+			}
+			if job.GroupID != "" && pinnedGroups[job.GroupID] {
+				return 0, errors.New("所选条目所在的合并组已有成员在上传或已完成，不能重新编组")
+			}
+			class := job.AlbumClass()
+			if albumClass == "" {
+				albumClass = class
+			} else if albumClass != class {
+				return 0, errors.New("原图文件不能与相册图或视频合并在同一组，请分开合并")
+			}
+			if firstIdx < 0 {
+				firstIdx = i
+			}
+			selectedSet[job.ID] = struct{}{}
+			selected = append(selected, job)
+		}
+		if len(selected) < 2 {
+			return 0, errors.New("请至少选择 2 个待上传或已中断的文件再合并")
+		}
+		if len(selected) > model.MaxAlbumSize {
+			return 0, fmt.Errorf("单组合并最多支持 %d 个文件", model.MaxAlbumSize)
+		}
+
+		newGID, err := newGroupID(existingGroups)
+		if err != nil {
+			return 0, err
+		}
+		for i := range selected {
+			if selected[i].GroupID != newGID {
+				selected[i].GroupID = newGID
+				if selected[i].Staged != nil {
+					selected[i].Staged = nil
+					selected[i].Uploaded = 0
+				}
+			}
+		}
+
+		nextJobs := make([]model.Job, 0, len(current))
+		inserted := false
+		for i, job := range current {
+			if i == firstIdx && !inserted {
+				nextJobs = append(nextJobs, selected...)
+				inserted = true
+			}
+			if _, ok := selectedSet[job.ID]; ok {
+				continue
+			}
+			nextJobs = append(nextJobs, job)
+		}
+		if !inserted {
+			nextJobs = append(nextJobs, selected...)
+		}
+		cleanupSingleMemberEditableGroups(nextJobs, protected)
+		compactGroupsContiguous(nextJobs, pinnedGroups)
+		reindexJobs(nextJobs)
+
+		if err := c.persistCandidate(nextJobs, channel, paused, revision); err != nil {
+			if errors.Is(err, errQueueChanged) {
+				continue
+			}
+			c.setPersistenceError(err)
+			return 0, err
+		}
+		if c.commitCandidate(nextJobs, folder, revision) {
+			c.cancelLookaheadForJobs(selectedSet)
+			return len(selected), nil
+		}
+	}
+}
+
+// UngroupJobs detaches editable selected jobs from their media groups so they
+// are sent individually. Any remaining single-member group is automatically
+// dissolved.
+func (c *Controller) UngroupJobs(ids []string) (int, error) {
+	requested := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			requested[id] = struct{}{}
+		}
+	}
+	if len(requested) == 0 {
+		return 0, nil
+	}
+	if !c.opMu.TryLock() {
+		return 0, errors.New("扫描或移动操作正在进行，请稍后重试")
+	}
+	defer c.opMu.Unlock()
+
+	for {
+		c.mu.RLock()
+		nextJobs := cloneJobsForPersistence(c.jobs)
+		revision := c.queueRevision
+		channel := c.channel
+		paused := c.paused
+		folder := c.folder
+		activeSet := c.activeIDSetLocked()
+		pendingRemoval := make(map[string]struct{}, len(c.pendingRemoval))
+		for id := range c.pendingRemoval {
+			pendingRemoval[id] = struct{}{}
+		}
+		c.mu.RUnlock()
+
+		pinnedGroups := make(map[string]bool)
+		for _, job := range nextJobs {
+			if job.GroupID == "" {
+				continue
+			}
+			_, isActive := activeSet[job.ID]
+			_, isPending := pendingRemoval[job.ID]
+			if isActive || isPending || isPinnedState(job.State) || !isCaptionEditableState(job.State) {
+				pinnedGroups[job.GroupID] = true
+			}
+		}
+
+		ungrouped := 0
+		for i := range nextJobs {
+			job := &nextJobs[i]
+			if _, ok := requested[job.ID]; !ok || job.GroupID == "" {
+				continue
+			}
+			if pinnedGroups[job.GroupID] {
+				continue
+			}
+			_, isActive := activeSet[job.ID]
+			_, isPending := pendingRemoval[job.ID]
+			if isActive || isPending || isPinnedState(job.State) || !isCaptionEditableState(job.State) {
+				continue
+			}
+			job.GroupID = ""
+			if job.Staged != nil {
+				job.Staged = nil
+				job.Uploaded = 0
+			}
+			ungrouped++
+		}
+		if ungrouped == 0 {
+			return 0, nil
+		}
+		protected := make(map[string]struct{}, len(activeSet)+len(pendingRemoval))
+		for id := range activeSet {
+			protected[id] = struct{}{}
+		}
+		for id := range pendingRemoval {
+			protected[id] = struct{}{}
+		}
+		cleanupSingleMemberEditableGroups(nextJobs, protected)
+		compactGroupsContiguous(nextJobs, pinnedGroups)
+		reindexJobs(nextJobs)
+
+		if err := c.persistCandidate(nextJobs, channel, paused, revision); err != nil {
+			if errors.Is(err, errQueueChanged) {
+				continue
+			}
+			c.setPersistenceError(err)
+			return 0, err
+		}
+		if c.commitCandidate(nextJobs, folder, revision) {
+			c.cancelLookaheadForJobs(requested)
+			return ungrouped, nil
 		}
 	}
 }
@@ -257,7 +613,7 @@ func (c *Controller) requestActiveRemovalLocked(selected map[string]struct{}) ([
 				continue
 			}
 			state := c.jobs[index].State
-			if !pendingRemovalEligibleState(state) && !(state == model.JobQueued && st.retryWait) {
+			if !pendingRemovalEligibleState(state) && state != model.JobQueued {
 				continue
 			}
 			if c.pendingRemoval == nil {
@@ -335,7 +691,7 @@ func (c *Controller) requestActiveRemovalLocked(selected map[string]struct{}) ([
 		}
 	}
 	index := findJobIndexLocked(c.jobs, id)
-	if index < 0 || !pendingRemovalEligibleState(c.jobs[index].State) {
+	if index < 0 || (!pendingRemovalEligibleState(c.jobs[index].State) && c.jobs[index].State != model.JobQueued) {
 		return nil, nil
 	}
 	cancel := c.requestPendingRemovalLocked(id)
@@ -378,6 +734,11 @@ func (c *Controller) RemoveJobs(ids []string) (RemovalResult, error) {
 			}
 			return RemovalResult{PendingRemovalIDs: pending}, nil
 		}
+		protected := c.activeIDSetLocked()
+		for pid := range c.pendingRemoval {
+			protected[pid] = struct{}{}
+		}
+		cleanupSingleMemberEditableGroups(nextJobs, protected)
 		c.mu.Unlock()
 		if err := c.persistCandidate(nextJobs, channel, paused, revision); err != nil {
 			if errors.Is(err, errQueueChanged) {
@@ -393,6 +754,7 @@ func (c *Controller) RemoveJobs(ids []string) (RemovalResult, error) {
 			selected,
 		)
 		if committed {
+			c.cancelLookaheadForJobs(selected)
 			if cancel != nil {
 				cancel()
 			}
@@ -434,6 +796,11 @@ func (c *Controller) ClearQueue() (RemovalResult, error) {
 			}
 			return RemovalResult{PendingRemovalIDs: pending}, nil
 		}
+		protected := c.activeIDSetLocked()
+		for pid := range c.pendingRemoval {
+			protected[pid] = struct{}{}
+		}
+		cleanupSingleMemberEditableGroups(nextJobs, protected)
 		c.mu.Unlock()
 		if err := c.persistCandidate(nextJobs, channel, paused, revision); err != nil {
 			if errors.Is(err, errQueueChanged) {
@@ -449,6 +816,13 @@ func (c *Controller) ClearQueue() (RemovalResult, error) {
 			nil,
 		)
 		if committed {
+			c.mu.Lock()
+			cancels := c.takeAllLookaheadCancelsLocked()
+			clear(c.lookaheads)
+			c.mu.Unlock()
+			for _, fn := range cancels {
+				fn()
+			}
 			if cancel != nil {
 				cancel()
 			}
@@ -471,6 +845,10 @@ func (c *Controller) RemoveCompleted() (RemovalResult, error) {
 		channel := c.channel
 		paused := c.paused
 		folder := c.folder
+		protected := c.activeIDSetLocked()
+		for pid := range c.pendingRemoval {
+			protected[pid] = struct{}{}
+		}
 		c.mu.RUnlock()
 		nextJobs, removed := filteredJobs(current, func(job model.Job) bool {
 			return job.State == model.JobSent || job.State == model.JobMoved
@@ -479,6 +857,7 @@ func (c *Controller) RemoveCompleted() (RemovalResult, error) {
 		if removed == 0 {
 			return result, nil
 		}
+		cleanupSingleMemberEditableGroups(nextJobs, protected)
 		if err := c.persistCandidate(nextJobs, channel, paused, revision); err != nil {
 			if errors.Is(err, errQueueChanged) {
 				continue
@@ -535,6 +914,13 @@ func (c *Controller) ResetJobs(mode ResetMode, ids []string) (int, error) {
 
 		nextJobs := append([]model.Job(nil), current...)
 		resetCount := 0
+		protected := make(map[string]struct{}, len(activeSet)+len(pendingRemoval))
+		for id := range activeSet {
+			protected[id] = struct{}{}
+		}
+		for id := range pendingRemoval {
+			protected[id] = struct{}{}
+		}
 		for i := range nextJobs {
 			job := &nextJobs[i]
 			_, isActive := activeSet[job.ID]
@@ -544,11 +930,15 @@ func (c *Controller) ResetJobs(mode ResetMode, ids []string) (int, error) {
 			}
 			job.State = model.JobQueued
 			resetPendingJobProgress(job)
+			if hasLockedGroupSibling(nextJobs, job.GroupID, job.ID, activeSet, pendingRemoval) {
+				job.GroupID = ""
+			}
 			resetCount++
 		}
 		if resetCount == 0 {
 			return 0, nil
 		}
+		cleanupSingleMemberEditableGroups(nextJobs, protected)
 		if err := c.persistCandidate(nextJobs, channel, paused, revision); err != nil {
 			if errors.Is(err, errQueueChanged) {
 				continue
@@ -745,10 +1135,10 @@ func (c *Controller) commitRemovalCandidate(
 }
 
 func (c *Controller) preserveActiveProgressLocked(jobs []model.Job) {
-	// Progress callbacks intentionally do not advance queueRevision. Preserve
-	// all currently active records when a structural edit was prepared from an
-	// earlier snapshot, otherwise an edit completing just after Save could
-	// roll Uploaded/BytesPerSecond back to stale values.
+	// Progress, resume checkpoints, and repair notes intentionally do not
+	// advance queueRevision. Preserve all currently active records when a
+	// structural edit was prepared from an earlier snapshot, otherwise an edit
+	// completing just after Save could roll those fields back to stale values.
 	activeIDs := c.activeIDSetLocked()
 	if len(activeIDs) == 0 {
 		return
@@ -758,13 +1148,21 @@ func (c *Controller) preserveActiveProgressLocked(jobs []model.Job) {
 		if currentIndex < 0 {
 			continue
 		}
+		cur := c.jobs[currentIndex]
 		for index := range jobs {
 			if jobs[index].ID == id {
-				// Only progress fields are intentionally omitted from
-				// queueRevision. Keep the candidate's Position and all
-				// durable state so deletion/reindex edits remain coherent.
-				jobs[index].Uploaded = c.jobs[currentIndex].Uploaded
-				jobs[index].BytesPerSecond = c.jobs[currentIndex].BytesPerSecond
+				jobs[index].Uploaded = cur.Uploaded
+				jobs[index].BytesPerSecond = cur.BytesPerSecond
+				jobs[index].Note = cur.Note
+				jobs[index].UploadFileID = cur.UploadFileID
+				jobs[index].UploadParts = cur.UploadParts
+				jobs[index].UploadPartSize = cur.UploadPartSize
+				if cur.UploadPartsAt != nil {
+					partsAt := *cur.UploadPartsAt
+					jobs[index].UploadPartsAt = &partsAt
+				} else {
+					jobs[index].UploadPartsAt = nil
+				}
 				break
 			}
 		}
@@ -819,11 +1217,18 @@ func (c *Controller) ApplyUploadLimit(maxBytes int64) error {
 		paused := c.paused
 		folder := c.folder
 		revision := c.queueRevision
+		protected := c.activeIDSetLocked()
+		for pid := range c.pendingRemoval {
+			protected[pid] = struct{}{}
+		}
 		c.mu.RUnlock()
 
 		changed := false
 		for i := range jobs {
 			job := &jobs[i]
+			if _, isProtected := protected[job.ID]; isProtected {
+				continue
+			}
 			switch job.State {
 			case model.JobQueued, model.JobInterrupted, model.JobOversize:
 			default:
@@ -845,6 +1250,7 @@ func (c *Controller) ApplyUploadLimit(maxBytes int64) error {
 		if !changed {
 			return nil
 		}
+		cleanupSingleMemberEditableGroups(jobs, protected)
 		if err := c.persistCandidate(jobs, channel, paused, revision); err != nil {
 			if errors.Is(err, errQueueChanged) {
 				continue
