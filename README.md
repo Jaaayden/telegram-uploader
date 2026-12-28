@@ -33,7 +33,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/main-dark.png">
-    <img src="docs/screenshots/main-light.png" alt="Telegram Uploader main queue window showing sequential uploads, completion stats, live speed, and oversize warning (demo data, zh-CN UI)" width="900">
+    <img src="docs/screenshots/main-light.png" alt="Telegram Uploader main queue window showing sequential video and image uploads with thumbnails, completion stats, live speed, and oversize warning (demo data, zh-CN UI)" width="900">
   </picture>
   <br>
   <em>Main queue running in safe <code>--demo</code> mode (follows system light/dark theme; current desktop UI is Simplified Chinese only).</em>
@@ -52,19 +52,19 @@
 - **Bot-only MTProto upload (no 50 MB cap):** Never logs into a personal phone account. Uploads directly over Telegram MTProto via `gotd/td` and displays the Bot's real server-reported file size limit (typically ~2 GiB / 1.95 GiB).
 - **No duplicate posts on interruption:** Failures during chunk transfer retry automatically (5 times, `2/5/10/20/40s` backoff) from confirmed `512 KiB` parts. Interruptions at the final message-submission step stop as **"待确认" (Needs Confirmation)** instead of retrying blindly.
 - **Persistent queue with full control:** Drag-and-drop files or folders, duplicate detection, drag-to-reorder, batch Caption templates (`{name}`, `{index}`, `{total}`), safe cross-volume file moving (SHA-256 verified before removing source), pause/resume, scheduled start, and background menu bar / tray operation.
-- **Tunable throughput without wasting quota:** Switch between Compatibility (`4`), Balanced (`8`, default), and Fast (`12`) concurrent parts (applies to the next video), plus a live upload rate limit (`MB/s` or unlimited, effective immediately including active uploads).
+- **Tunable throughput without wasting quota:** Defaults to adaptive **Auto** concurrency (`2–16` parts, adjusts live to throughput, latency, and rate/flood signals), with fixed Compatibility (`4`), Balanced (`8`), and Fast (`12`) presets, plus a live upload rate limit (`MB/s` or unlimited) — both effective immediately including active uploads.
 - **Tiny, self-contained native footprint:** Uses the OS WebView (`WKWebView` on macOS, `WebView2` on Windows) with zero bundled Chromium, zero network listeners, and no Go/Python/FFmpeg/TDLib/Local Bot API Server prerequisites.
 
-| Metric (measured from `v2.6.0` Release &amp; CI) | macOS (arm64) | macOS (x86_64) | Windows (amd64) |
+| Metric (measured from `v2026.12.2` Release &amp; CI) | macOS (arm64) | macOS (x86_64) | Windows (amd64) |
 | :--- | ---: | ---: | ---: |
-| Release artifact size | 5.94 MiB (`6,230,777 B`) | 6.64 MiB (`6,962,083 B`) | 19.00 MiB (`19,920,384 B`) |
+| Release artifact size | 6.57 MiB (`6,893,671 B`) | 7.34 MiB (`7,697,889 B`) | 20.97 MiB (`21,992,448 B`) |
 | CI size budget (`.github/workflows/build.yml`) | 12 MiB | 12 MiB | 30 MiB |
 | Part size / Resume threshold | `512 KiB` / `> 10 MiB` | `512 KiB` / `> 10 MiB` | `512 KiB` / `> 10 MiB` |
 | Automatic in-app updates | Yes (`releases/latest`) | Yes (`releases/latest`) | Yes (`releases/latest`) |
 
 ```mermaid
 flowchart LR
-  A["Local MP4 Queue<br/>(Natural sort, JSON)"] --> B["Upload 512 KiB Parts<br/>(4 / 8 / 12 threads, Rate limit)"]
+  A["Local Video &amp; Image Queue<br/>(Natural sort, JSON)"] --> B["Upload 512 KiB Parts<br/>(Auto 2–16 / 4 / 8 / 12, Rate limit)"]
   B -->|"Intermittent error"| R["Auto Retry (5x)<br/>2s → 5s → 10s → 20s → 40s<br/>Resume from confirmed parts"]
   R --> B
   B -->|"Parts ready"| C{"Submit Mode"}
@@ -82,6 +82,12 @@ flowchart LR
 
 ## Screenshots
 
+<p align="center">
+  <img src="docs/screenshots/add-files-modal.png" alt="Add files modal showing mixed video and image candidates with thumbnails, Photo vs Original Document toggle, and Single vs Album (2–10 items) selector (demo data, zh-CN UI)" width="820">
+  <br>
+  <em><strong>Add Files Modal</strong> — Mixed video &amp; image thumbnails, Photo vs Original Document toggle, and Single or Album (2–10 items) grouping.</em>
+</p>
+
 <table>
   <tr>
     <td width="50%" align="center">
@@ -90,9 +96,9 @@ flowchart LR
       <sub><strong>Connection &amp; Channel Binding</strong> — Secrets stay in the OS keyring and are never echoed back.</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/settings-upload.png" alt="Settings panel showing concurrency presets (4/8/12), rate limit input and presets, real-time Bot file size limit, About v2.6.0, and disk log toggle" width="100%">
+      <img src="docs/screenshots/settings-upload.png" alt="Settings panel showing adaptive Auto (2–16) and fixed concurrency presets (4/8/12), rate limit input and presets, real-time Bot file size limit, About v2026.12.2, and disk log toggle" width="100%">
       <br>
-      <sub><strong>Upload Tuning &amp; About</strong> — Concurrency profiles, live rate limiter, Bot limit (1.95 GB), and v2.6.0 updater.</sub>
+      <sub><strong>Upload Tuning &amp; About</strong> — Auto (2–16) &amp; fixed concurrency presets, live rate limiter, Bot limit (1.95 GB), and v2026.12.2 updater.</sub>
     </td>
   </tr>
   <tr>
@@ -151,19 +157,19 @@ Download the package matching your system from [GitHub Releases](https://github.
 1. **Create Telegram credentials:** Get an `API ID` and `API Hash` from [my.telegram.org](https://my.telegram.org/), create a Bot via [BotFather](https://t.me/BotFather) to get a `Bot Token`, and add the Bot as an **Administrator** to your target Channel with only the **Post Messages** permission.
 2. **Connect:** Open the app, click the top-left connection status or **设置 (Settings)**, fill in the three credentials (optional `SOCKS5` proxy), and click **保存并连接 (Save &amp; Connect)**. Saved secrets are never echoed back; leave fields blank to keep existing values.
 3. **Bind the channel:** Click **绑定频道 (Bind Channel)**, copy the one-time verification code, and post it temporarily to your target channel. The app verifies posting permission and saves the channel automatically.
-4. **Test small first:** Drop two tiny MP4 files to verify ordering, caption formatting, and channel permissions before queuing a large batch.
+4. **Test small first:** Drop two tiny MP4 or image files to verify ordering, caption formatting, and channel permissions before queuing a large batch.
 
 <details>
 <summary><strong>Daily usage &amp; advanced features</strong></summary>
 
-- **Adding videos &amp; albums:** Drag files/folders onto the window or click **添加视频 (Add Videos)**. Folders scan only top-level `.mp4` files (no recursion, no symlinks). Candidates sort naturally (`2.mp4` before `10.mp4`). When adding 2+ videos, choose **单独发送 (Single)** or **合并发送 (Album, up to 10/message)**; trailing single items send individually, and oversize videos are excluded from grouping.
+- **Adding videos, images &amp; albums:** Drag files/folders onto the window or click **添加文件 (Add Files)**. Folders scan only top-level `.mp4` and supported image files (no recursion, no symlinks). Candidates sort naturally (`2.mp4` before `10.mp4`). When images are present, pick **Photo (相册图)** or **Original Document (原图文件)** and choose how to handle restricted photos (auto-convert/resize to JPG, send as original document, or skip). When adding 2+ items, choose **单独发送 (Single)** or **合并发送 (Album, 2–10 items/message)**; trailing single items send individually, and oversize items are excluded and break contiguous runs.
 - **Duplicates:** Identical queued paths prompt you to either **跳过重复的 (Skip, default)** or **重新加入队列 (Re-queue at tail; already-sent items will post again)**. Active/sending/confirming items cannot be replaced. Same-name + same-size files in another directory are flagged as suspected duplicates and unchecked by default.
 - **Queue management &amp; reordering:** Filter tabs (**全部 / 待上传 / 进行中 / 已完成 / 需处理**), multi-select, batch delete (local queue only — never deletes disk files or Telegram messages), **重置任务 (Reset)** for cancelled/failed/interrupted/skipped jobs, and **移动文件 (Move Files)** for oversize/failed/sent/selected jobs (never overwrites targets; cross-volume moves copy, verify SHA-256, sync, then delete source). Queued items reorder via drag handle (`⋮⋮`) or toolbar buttons.
 - **Custom &amp; batch Captions:** Single or batch edit for queued/recoverable items: template placeholders `{name}`, `{index}`, `{total}`, prefix/suffix, find/replace, empty caption (no text), or restore filename default. Album groups share one caption (newline-joined filenames by default, truncated at 1,024 UTF-16 code units).
 - **Pause, resume &amp; schedule:** Pause stops immediately and resumes from confirmed parts later; **传完当前后暂停 (Pause after current)** waits for the active file. Scheduling works while idle, paused, or uploading (uploading → pauses now, resumes at scheduled time). Keep the app running in the background; quitting fully prevents automatic wake-up, and pending schedules restore on next launch.
 - **Background run &amp; single instance:** Closing the window (`⌘W` / close button) hides it to the macOS menu bar or Windows notification area while uploads/schedules keep running. Re-launching brings the existing window forward instead of spawning a second Bot instance. Quit via tray/menu **退出** or `⌘Q` (prompts if uploading or scheduled).
 - **Resumable uploads &amp; missing-part repair:** Files `> 10 MiB` upload in `512 KiB` parts via `upload.saveBigFilePart`. Telegram keeps uploaded parts for an undocumented window ("minutes to hours"). On resume, remaining parts upload first; if Telegram reports `FILE_PART_*` missing on submit (no message created), only the earlier missing parts are re-uploaded under the same file ID (**正在补传 xx%**). Only if that also fails is progress discarded for a full re-upload.
-- **Concurrency &amp; rate limiting:** Compatibility (`4` parts) suits restricted proxies/unstable links; Balanced (`8`, default, ~4 MiB in flight) suits most connections; Fast (`12`) helps high-latency, high-bandwidth links. No synthetic speed-test uploads are performed. Rate limits apply immediately (including active uploads) as an average speed over `512 KiB` bursts.
+- **Concurrency &amp; rate limiting:** Defaults to **Auto (`2–16` adaptive, recommended)**, dynamically tuning part concurrency by throughput, latency, and rate/flood signals; fixed presets remain available for Compatibility (`4` parts), Balanced (`8` parts), and Fast (`12` parts). No synthetic speed-test uploads are performed. Both concurrency changes and rate limits apply immediately (including active uploads); rate limits act as an average speed over `512 KiB` bursts.
 
 </details>
 
@@ -191,7 +197,7 @@ Download the package matching your system from [GitHub Releases](https://github.
   - **Windows:** `%AppData%\TelegramUploader\` (auto-migrated from `TelegramVideoUploader\`)
 - **Credentials &amp; session encryption:** `Bot Token`, `API Hash`, `Proxy Password`, and the base64 32-byte `session_key` are stored **only** in the OS keyring (`telegram-uploader` via `zalando/go-keyring`: macOS Keychain / Windows Credential Manager; auto-copied once from `telegram-video-uploader`) — never in JSON files. `telegram-session.enc` is encrypted with **AES-256-GCM** (nonce prepended, atomic `0600` write).
 - **Network &amp; telemetry:** **Zero telemetry, zero analytics, zero automatic log uploads.** Normal desktop builds listen on **no network ports** (UI loads from memory via WKWebView / WebView2). Outbound connections go only to Telegram MTProto servers (optionally via your SOCKS5 proxy) and GitHub API/Releases for update checks (toggleable). Update checksums (`SHA256SUMS`) protect against corrupted downloads over HTTPS; they are not an independent code signature.
-- **Log privacy &amp; redaction:** Disk logging (`logs/app.log`) can be turned off via the **持久化保存到磁盘** toggle and wiped anytime with **清除日志** (deletes both UI panel and disk backups). `app.log` redacts common credential formats (`api_hash`, `bot_token`, `password`, `secret`, `bearer`, Telegram bot-token patterns), though it records **video basenames** (without folder paths). `crash-<run-id>.log` is raw Go runtime panic output and is **not redacted** — always inspect before sharing.
+- **Log privacy &amp; redaction:** Disk logging (`logs/app.log`) can be turned off via the **持久化保存到磁盘** toggle and wiped anytime with **清除日志** (deletes both UI panel and disk backups). `app.log` redacts common credential formats (`api_hash`, `bot_token`, `password`, `secret`, `bearer`, Telegram bot-token patterns), though it records **media basenames** (without folder paths). `crash-<run-id>.log` is raw Go runtime panic output and is **not redacted** — always inspect before sharing.
 
 <details>
 <summary><strong>Reliability &amp; recovery matrix</strong></summary>
@@ -236,7 +242,7 @@ On Windows, if the window closes silently without a Go crash file (e.g., GPU dri
 | In-app update says read-only / App Translocation | macOS | Drag the `.app` out of Downloads/DMG into `/Applications` before launching, or download the new zip manually. |
 | "Microsoft Edge WebView2 runtime not found" | Windows | Install the official Evergreen WebView2 Runtime linked in the dialog, then relaunch. |
 | SmartScreen "Unknown publisher" warning | Windows | Click **More info → Run anyway** (binaries are not yet code-signed). |
-| Job stuck in **待确认 (Needs Confirmation)** | All | Open your Telegram channel and check if the video posted, then choose **已送达 (Mark Sent)**, **重新上传 (Re-upload)**, or **跳过 (Skip)**. |
+| Job stuck in **待确认 (Needs Confirmation)** | All | Open your Telegram channel and check if the file posted, then choose **已送达 (Mark Sent)**, **重新上传 (Re-upload)**, or **跳过 (Skip)**. |
 | Update or Telegram connection times out | All | Configure your `SOCKS5` proxy in **设置 → Telegram 连接**; the updater automatically uses the same proxy. |
 | Need to roll back a broken update | macOS / Windows | Restore the parked copy beside the app (macOS: `.TelegramUploader.app.previous`; Windows: `*.exe.old`). |
 | Why not use a personal account for Premium 4 GB? | All | Telegram does not grant personal Premium limits to Bots, and avoiding user-account automation reduces account-restriction risk. |
@@ -316,7 +322,7 @@ Real Telegram end-to-end testing must be performed locally with your own credent
 - [`Eyevinn/mp4ff`](https://github.com/Eyevinn/mp4ff) (`v0.63.0`, MIT) — MP4 metadata parsing and container diagnostics.
 - [`wailsapp/go-webview2`](https://github.com/wailsapp/go-webview2) (`v1.0.23`, MIT) — pure-Go Windows WebView2 bindings.
 - [`zalando/go-keyring`](https://github.com/zalando/go-keyring) (`v0.2.8`, MIT) — cross-platform OS keyring access.
-- [`golang.org/x/image`](https://pkg.go.dev/golang.org/x/image) (BSD-3-Clause) — pure-Go BMP/TIFF/WebP decoding and high-quality image resizing.
+- [`golang.org/x/image`](https://pkg.go.dev/golang.org/x/image) (`v0.49.0`, BSD-3-Clause) — pure-Go BMP/TIFF/WebP decoding and high-quality image resizing.
 - [`golang.org/x/net`](https://pkg.go.dev/golang.org/x/net) (`v0.63.0`, BSD-3-Clause) &amp; [`golang.org/x/sys`](https://pkg.go.dev/golang.org/x/sys) (`v0.51.0`, BSD-3-Clause) — SOCKS5 proxy and OS runtime helpers.
 - System WebViews: Apple `WKWebView` (macOS) and Microsoft Edge `WebView2` (Windows).
 - App icon: original vector artwork at [`packaging/icon/icon.svg`](./packaging/icon/icon.svg).
