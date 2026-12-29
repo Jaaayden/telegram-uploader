@@ -258,7 +258,7 @@ On Windows, if the window closes silently without a Go crash file (e.g., GPU dri
 
 - **UI (`internal/webui/`):** Self-contained pure HTML/CSS/JS embedded via `go:embed` with no build step and no third-party frontend dependencies. Talks to Go over the native WebView message channel (`WKWebView` / `WebView2`), never listens on a TCP port in production, and follows system light/dark mode.
 - **Core separation:** Connection, queue, scheduling, rate limiting, and updater rules live in `internal/service/` and `internal/app/`; the UI sends requests and receives incremental row diffs.
-- **Icon:** `packaging/icon/icon.svg` is the single source file; platform icons are generated via [`packaging/icon/README.md`](./packaging/icon/README.md).
+- **Icon:** `packaging/icon/AppIcon.swift` is the single CoreGraphics vector source; platform icons are generated via [`packaging/icon/README.md`](./packaging/icon/README.md).
 
 </details>
 
@@ -325,7 +325,7 @@ Real Telegram end-to-end testing must be performed locally with your own credent
 - [`golang.org/x/image`](https://pkg.go.dev/golang.org/x/image) (`v0.49.0`, BSD-3-Clause) — pure-Go BMP/TIFF/WebP decoding and high-quality image resizing.
 - [`golang.org/x/net`](https://pkg.go.dev/golang.org/x/net) (`v0.63.0`, BSD-3-Clause) &amp; [`golang.org/x/sys`](https://pkg.go.dev/golang.org/x/sys) (`v0.51.0`, BSD-3-Clause) — SOCKS5 proxy and OS runtime helpers.
 - System WebViews: Apple `WKWebView` (macOS) and Microsoft Edge `WebView2` (Windows).
-- App icon: original vector artwork at [`packaging/icon/icon.svg`](./packaging/icon/icon.svg).
+- App icon: original Swift CoreGraphics artwork at [`packaging/icon/AppIcon.swift`](./packaging/icon/AppIcon.swift).
 
 ---
 

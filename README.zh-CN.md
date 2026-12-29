@@ -278,7 +278,7 @@ Windows 上若出现无提示消失且无 Go 崩溃日志，请结合**可靠性
 
 - **界面（`internal/webui/`）**：纯 HTML / CSS / JS，无构建步骤和第三方前端依赖，通过 `go:embed` 内联到二进制中，由系统 `WKWebView` / `WebView2` 从内存加载，通过消息通道与 Go 通信，不监听网络端口，跟随系统浅色 / 深色外观。
 - **逻辑分离**：连接、队列、定时、限速和更新逻辑集中在 `internal/service/` 与 `internal/app/`；队列变化只向界面推送增量差异。
-- **图标**：唯一源文件为 `packaging/icon/icon.svg`，其他尺寸/格式生成方式见 [`packaging/icon/README.md`](./packaging/icon/README.md)。
+- **图标**：唯一源文件为 `packaging/icon/AppIcon.swift`（Swift CoreGraphics 矢量绘制），其他尺寸/格式生成方式见 [`packaging/icon/README.md`](./packaging/icon/README.md)。
 
 </details>
 
@@ -345,7 +345,7 @@ go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 - [`golang.org/x/image`](https://pkg.go.dev/golang.org/x/image)（`v0.49.0`，BSD-3-Clause）— 纯 Go BMP/TIFF/WebP 解码与高质量图片缩放。
 - [`golang.org/x/net`](https://pkg.go.dev/golang.org/x/net)（`v0.63.0`，BSD-3-Clause）与 [`golang.org/x/sys`](https://pkg.go.dev/golang.org/x/sys)（`v0.51.0`，BSD-3-Clause）— SOCKS5 代理与系统调用支持。
 - 系统 WebView：Apple `WKWebView`（macOS）与 Microsoft Edge `WebView2`（Windows）。
-- 应用图标：仓库原创矢量图 [`packaging/icon/icon.svg`](./packaging/icon/icon.svg)。
+- 应用图标：仓库原创 Swift CoreGraphics 绘制脚本 [`packaging/icon/AppIcon.swift`](./packaging/icon/AppIcon.swift)。
 
 ---
 
